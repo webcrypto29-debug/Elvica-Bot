@@ -1,27 +1,68 @@
 import os
 import io
+import hmac
+import hashlib
 import time
 import html
 import asyncio
 import threading
 import uuid
+import json
 import certifi
 import pymongo
 import dns.resolver
 import qrcode
+import requests
 from datetime import datetime, timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
 )
 
-# ----------------- SERVER KEEP-ALIVE -----------------
+# ----------------- SERVER KEEP-ALIVE & WEBHOOK -----------------
+BOT_APP = None
+BOT_LOOP = None
+
+
 class SimpleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"Bot is active and running!")
+
+    def do_POST(self):
+        if self.path.split("?", 1)[0] != "/webhook/upi":
+            self.send_response(404)
+            self.end_headers()
+            return
+        if BOT_APP is None or BOT_LOOP is None or not BOT_LOOP.is_running():
+            self.send_response(503)
+            self.end_headers()
+            self.wfile.write(b"Bot is not ready")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 1024 * 1024:
+                self.send_response(413)
+                self.end_headers()
+                return
+            raw_body = self.rfile.read(length)
+            timestamp = self.headers.get("X-Timestamp") or self.headers.get("X-Webhook-Timestamp")
+            signature = self.headers.get("X-Signature") or self.headers.get("X-Webhook-Signature")
+            future = asyncio.run_coroutine_threadsafe(
+                handle_verified_webhook_event(BOT_APP, raw_body, timestamp, signature),
+                BOT_LOOP,
+            )
+            ok, reason = future.result(timeout=10)
+            self.send_response(200 if ok else 401)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"OK" if ok else str(reason).encode("utf-8")[:300])
+        except Exception as exc:
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(str(exc).encode("utf-8")[:300])
 
     def log_message(self, format, *args):
         return
@@ -54,7 +95,21 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID") or "2065836523")
 UPI_ID = (os.environ.get("UPI_ID") or "8810588464@fam").strip()
 PAYEE_NAME = (os.environ.get("PAYEE_NAME") or "Elvica Store").strip()
 
+UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "https://sukiuspanelshop.vipsite.in/v1").strip()
+PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "fam_033b59e4dd2939d03fda4cc662bde81606568e79").strip()
+UPI_WEBHOOK_SECRET = (os.environ.get("UPI_WEBHOOK_SECRET") or "").strip()
+
 IST = timezone(timedelta(hours=5, minutes=30))
+
+COMMANDS_HELP_TEXT = (
+    "📌 <b>All Bot Commands:</b>\n"
+    "• /start — Start bot ya file/batch link open karein\n"
+    "• /help — Saari commands ki list dekhein\n"
+    "• /genlink — Single file, photo, video ya text ka link banayein\n"
+    "• /batch — Multiple files ka batch link banayein (start/finish ke liye /batch)\n"
+    "• /setprice &lt;id&gt; &lt;amount&gt; — File/batch ka price set karein (0 = free)\n"
+    "• /unlock &lt;user_id&gt; &lt;id&gt; — Kisi user ko item ka access manually dein"
+)
 
 # ----------------- DATABASE SETUP -----------------
 mongo_client = pymongo.MongoClient(
@@ -176,10 +231,10 @@ def grant_paid_access(user_id: int, item_id: str, item_type: str):
     )
 
 
-def build_upi_qr_image(amount: float, note: str) -> io.BytesIO:
+def build_upi_qr_image(amount: float, note: str, order_ref: str = "") -> io.BytesIO:
     amt_str = f"{float(amount):.2f}"
     safe_payee = PAYEE_NAME.replace("&", " ")
-    safe_note = clean_label(note, "File Payment", 30).replace("&", " ")
+    safe_note = clean_label(f"{note} {order_ref}".strip(), "File Payment", 35).replace("&", " ")
     upi_link = f"upi://pay?pa={UPI_ID}&pn={safe_payee}&am={amt_str}&cu=INR&tn={safe_note}"
     qr = qrcode.QRCode(version=1, box_size=8, border=3)
     qr.add_data(upi_link)
@@ -192,6 +247,168 @@ def build_upi_qr_image(amount: float, note: str) -> io.BytesIO:
     return buf
 
 
+# ----------------- AUTO-VERIFY GATEWAY & WEBHOOK -----------------
+def _api_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {PAY_API_KEY}",
+        "X-API-Key": PAY_API_KEY,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def _http_gateway_request(method: str, path: str, json_payload: dict | None = None):
+    base_clean = UPI_GATEWAY_URL.rstrip("/")
+    if not base_clean or not PAY_API_KEY:
+        return None, {"code": "not_configured", "message": "Gateway not configured"}
+    url = f"{base_clean}{path}"
+    try:
+        resp = requests.request(
+            method=method.upper(),
+            url=url,
+            headers=_api_headers(),
+            json=json_payload,
+            timeout=(3, 5),
+        )
+        data = resp.json() if resp.content else {}
+        if not isinstance(data, dict):
+            return None, {"code": "invalid_response", "message": "Invalid response"}
+        if isinstance(data.get("data"), dict):
+            outer = dict(data)
+            nested = dict(data["data"])
+            for k, v in outer.items():
+                if k not in ("data", "status") and k not in nested:
+                    nested[k] = v
+            data = nested
+        if resp.status_code >= 400 or data.get("error"):
+            return None, {"code": f"http_{resp.status_code}", "message": "Gateway error"}
+        return data, None
+    except Exception as e:
+        return None, {"code": "network_error", "message": str(e)}
+
+
+def _gateway_payment_status(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    candidates = [payload.get("payment_status"), payload.get("order_status"), payload.get("status")]
+    for parent_key in ("payment", "order", "transaction"):
+        parent = payload.get(parent_key)
+        if isinstance(parent, dict):
+            candidates.extend([parent.get("payment_status"), parent.get("status")])
+    for val in candidates:
+        if val is not None and str(val).strip():
+            return str(val).strip().lower()
+    return ""
+
+
+async def gw_create_order(amount: float, req_id: str, user_id: int, item_id: str):
+    payload = {
+        "amount": amount,
+        "order_id": req_id,
+        "metadata": {"user_id": int(user_id), "item_id": item_id},
+    }
+    return await asyncio.to_thread(_http_gateway_request, "POST", "/orders", payload)
+
+
+async def gw_get_order(order_ref: str):
+    return await asyncio.to_thread(_http_gateway_request, "GET", f"/orders/{order_ref}", None)
+
+
+def verify_webhook_signature(raw_body: bytes, timestamp_header: str | None, signature_header: str | None) -> tuple[bool, str]:
+    if not UPI_WEBHOOK_SECRET:
+        return False, "Webhook secret not set"
+    if not timestamp_header or not signature_header:
+        return False, "Missing signature headers"
+    try:
+        ts_num = float(timestamp_header.strip())
+    except ValueError:
+        return False, "Invalid timestamp"
+    if abs(time.time() - ts_num) > 300:
+        return False, "Timestamp expired"
+    signed_payload = f"{timestamp_header.strip()}.".encode("utf-8") + raw_body
+    expected_hex = hmac.new(UPI_WEBHOOK_SECRET.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    provided_hex = signature_header.strip().lower().removeprefix("sha256=")
+    if not hmac.compare_digest(expected_hex, provided_hex):
+        return False, "Invalid signature"
+    return True, "OK"
+
+
+def _mark_request_paid_once_sync(req_id: str, gw_id: str = ""):
+    updated = payment_requests_col.find_one_and_update(
+        {"_id": req_id, "status": {"$ne": "paid"}},
+        {
+            "$set": {
+                "status": "paid",
+                "gateway_order_id": gw_id or req_id,
+                "paid_at": time.time(),
+            }
+        },
+        return_document=pymongo.ReturnDocument.AFTER,
+    )
+    return updated is not None
+
+
+async def auto_fulfill_payment_request(context: ContextTypes.DEFAULT_TYPE, req_doc: dict, gw_id: str = ""):
+    req_id = req_doc["_id"]
+    uid = int(req_doc["user_id"])
+    item_id = req_doc["item_id"]
+    item_type = req_doc["item_type"]
+
+    first_time = await asyncio.to_thread(_mark_request_paid_once_sync, req_id, gw_id)
+    if not first_time:
+        return False
+
+    await asyncio.to_thread(grant_paid_access, uid, item_id, item_type)
+    try:
+        await context.bot.send_message(
+            chat_id=uid,
+            text="✅ Payment verified! Aapki file bheji ja rahi hai...",
+        )
+    except Exception:
+        pass
+    await send_requested_item_direct(context, uid, item_id, item_type)
+    return True
+
+
+async def poll_pending_auto_payments(context: ContextTypes.DEFAULT_TYPE):
+    if not UPI_GATEWAY_URL or not PAY_API_KEY:
+        return
+    pending_docs = await asyncio.to_thread(
+        lambda: list(
+            payment_requests_col.find({"status": {"$in": ["awaiting_user_payment", "pending_auto", "manual_requested"]}})
+            .sort("created_at", 1)
+            .limit(15)
+        )
+    )
+    for doc in pending_docs:
+        ref_id = doc.get("gateway_order_id") or doc["_id"]
+        data, err = await gw_get_order(ref_id)
+        if err:
+            continue
+        st = _gateway_payment_status(data)
+        if st in ("paid", "completed", "success", "verified", "captured"):
+            gw_id = str((data or {}).get("id") or (data or {}).get("order_id") or ref_id)
+            await auto_fulfill_payment_request(context, doc, gw_id)
+
+
+async def handle_verified_webhook_event(context: ContextTypes.DEFAULT_TYPE, raw_body: bytes, timestamp_hdr: str | None, sig_hdr: str | None):
+    ok, reason = verify_webhook_signature(raw_body, timestamp_hdr, sig_hdr)
+    if not ok:
+        return False, reason
+    payload = json.loads(raw_body.decode("utf-8"))
+    event = (payload.get("event") or "").strip().lower()
+    order_ref = payload.get("order_id") or payload.get("id")
+    if event in ("payment.verified", "payment.success", "order.paid") and order_ref:
+        doc = await asyncio.to_thread(
+            lambda: payment_requests_col.find_one(
+                {"$or": [{"_id": order_ref}, {"gateway_order_id": payload.get("id") or order_ref}]}
+            )
+        )
+        if doc:
+            await auto_fulfill_payment_request(context, doc, str(payload.get("id") or order_ref))
+    return True, "OK"
+
+
 async def send_upi_payment_box(
     context: ContextTypes.DEFAULT_TYPE,
     user,
@@ -202,9 +419,16 @@ async def send_upi_payment_box(
 ):
     uid = user.id
     req_id = f"REQ-{uuid.uuid4().hex[:8].upper()}"
+    gw_id = req_id
+
+    if UPI_GATEWAY_URL and PAY_API_KEY:
+        gw_data, _ = await gw_create_order(float(price_val), req_id, uid, item_id)
+        if isinstance(gw_data, dict):
+            gw_id = str(gw_data.get("id") or gw_data.get("order_id") or req_id)
 
     doc = {
         "_id": req_id,
+        "gateway_order_id": gw_id,
         "user_id": uid,
         "user_tag": format_user_tag(user),
         "item_id": item_id,
@@ -225,10 +449,13 @@ async def send_upi_payment_box(
     )
 
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ I Have Paid", callback_data=f"paid_done:{req_id}")]
+        [
+            InlineKeyboardButton("🔄 Check Status", callback_data=f"chk_st:{req_id}"),
+            InlineKeyboardButton("📝 Manual Request", callback_data=f"man_req:{req_id}"),
+        ]
     ])
 
-    qr_buf = await asyncio.to_thread(build_upi_qr_image, float(price_val), title)
+    qr_buf = await asyncio.to_thread(build_upi_qr_image, float(price_val), title, req_id)
     try:
         await context.bot.send_photo(
             chat_id=uid,
@@ -332,7 +559,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await context.bot.send_message(
         chat_id=uid,
-        text="👋 <b>Welcome!</b> Apni file ya batch link open karein ya /help dekhein.",
+        text=f"👋 <b>Welcome!</b> Apni file ya batch link open karein.\n\n{COMMANDS_HELP_TEXT}",
         parse_mode="HTML",
     )
 
@@ -340,16 +567,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message:
         return
-    text = (
-        "📌 <b>Commands:</b>\n"
-        "• /start - Start bot ya link open karein\n"
-        "• /help - Commands ki list dekhein\n"
-        "• /genlink - Single file/message ka link banayein\n"
-        "• /batch - Multiple files ka batch link banayein\n"
-        "• /setprice &lt;id&gt; &lt;price&gt; - File/batch ka price set karein\n"
-        "• /unlock &lt;user_id&gt; &lt;id&gt; - User ko access dein"
-    )
-    await update.message.reply_text(text, parse_mode="HTML")
+    await update.message.reply_text(COMMANDS_HELP_TEXT, parse_mode="HTML")
 
 
 async def genlink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -508,7 +726,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     uid = query.from_user.id
 
-    if data.startswith("paid_done:"):
+    if data.startswith("chk_st:"):
+        req_id = data.split(":", 1)[1].strip()
+        req_doc = await asyncio.to_thread(lambda: payment_requests_col.find_one({"_id": req_id}))
+        if not req_doc or int(req_doc.get("user_id", 0)) != int(uid):
+            return
+
+        if await asyncio.to_thread(has_paid_access, uid, req_doc["item_id"]):
+            await send_requested_item_direct(context, uid, req_doc["item_id"], req_doc["item_type"])
+            return
+
+        ref_id = req_doc.get("gateway_order_id") or req_id
+        gw_data, err = await gw_get_order(ref_id)
+        if not err and _gateway_payment_status(gw_data) in ("paid", "completed", "success", "verified", "captured"):
+            gw_id = str((gw_data or {}).get("id") or (gw_data or {}).get("order_id") or ref_id)
+            await auto_fulfill_payment_request(context, req_doc, gw_id)
+            return
+
+        await context.bot.send_message(
+            chat_id=uid,
+            text="⏳ Payment abhi pending hai. Auto-verify hote hi file aa jayegi ya Manual Request use karein.",
+        )
+        return
+
+    if data.startswith("man_req:"):
         req_id = data.split(":", 1)[1].strip()
         req_doc = await asyncio.to_thread(lambda: payment_requests_col.find_one({"_id": req_id}))
         if not req_doc or int(req_doc.get("user_id", 0)) != int(uid):
@@ -519,89 +760,30 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         await asyncio.to_thread(
-            lambda: payment_requests_col.update_one({"_id": req_id}, {"$set": {"status": "pending_admin"}})
+            lambda: payment_requests_col.update_one({"_id": req_id}, {"$set": {"status": "manual_requested"}})
         )
         await context.bot.send_message(
             chat_id=uid,
-            text="⏳ Aapki payment request bhej di gayi hai. Confirm hote hi file mil jayegi.",
+            text="📝 Manual request bhej di gayi hai. Complete hote hi aapko file mil jayegi.",
         )
 
         if ADMIN_ID:
             admin_text = (
-                f"💰 <b>Payment Request</b>\n"
+                f"📝 <b>Manual Request</b>\n"
                 f"User: {html.escape(req_doc.get('user_tag') or str(uid))} (<code>{uid}</code>)\n"
-                f"Item: <b>{html.escape(req_doc.get('item_title') or req_doc['item_id'])}</b>\n"
+                f"Item: <b>{html.escape(req_doc.get('item_title') or req_doc['item_id'])}</b> (<code>{html.escape(req_doc['item_id'])}</code>)\n"
                 f"Amount: <code>{fmt_money(req_doc.get('amount', 0))}</code>\n"
-                f"UPI ID: <code>{html.escape(req_doc.get('upi_id') or UPI_ID)}</code>"
+                f"UPI ID: <code>{html.escape(req_doc.get('upi_id') or UPI_ID)}</code>\n"
+                f"Unlock: <code>/unlock {uid} {html.escape(req_doc['item_id'])}</code>"
             )
-            admin_kb = InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("✅ Approve", callback_data=f"adm_ok:{req_id}"),
-                    InlineKeyboardButton("❌ Reject", callback_data=f"adm_no:{req_id}"),
-                ]
-            ])
             try:
                 await context.bot.send_message(
                     chat_id=ADMIN_ID,
                     text=admin_text,
-                    reply_markup=admin_kb,
                     parse_mode="HTML",
                 )
             except Exception:
                 pass
-        return
-
-    if data.startswith("adm_ok:"):
-        if not is_admin(uid):
-            return
-        req_id = data.split(":", 1)[1].strip()
-        req_doc = await asyncio.to_thread(lambda: payment_requests_col.find_one({"_id": req_id}))
-        if not req_doc:
-            return
-
-        target_uid = int(req_doc["user_id"])
-        item_id = req_doc["item_id"]
-        item_type = req_doc["item_type"]
-
-        await asyncio.to_thread(grant_paid_access, target_uid, item_id, item_type)
-        await asyncio.to_thread(
-            lambda: payment_requests_col.update_one({"_id": req_id}, {"$set": {"status": "approved"}})
-        )
-        try:
-            await query.edit_message_text(
-                f"✅ Approved for <code>{target_uid}</code> — <b>{html.escape(req_doc.get('item_title') or item_id)}</b>",
-                parse_mode="HTML",
-            )
-        except Exception:
-            pass
-
-        try:
-            await context.bot.send_message(chat_id=target_uid, text="✅ Payment approved! Aapki file bheji ja rahi hai.")
-        except Exception:
-            pass
-        await send_requested_item_direct(context, target_uid, item_id, item_type)
-        return
-
-    if data.startswith("adm_no:"):
-        if not is_admin(uid):
-            return
-        req_id = data.split(":", 1)[1].strip()
-        req_doc = await asyncio.to_thread(lambda: payment_requests_col.find_one({"_id": req_id}))
-        if not req_doc:
-            return
-
-        target_uid = int(req_doc["user_id"])
-        await asyncio.to_thread(
-            lambda: payment_requests_col.update_one({"_id": req_id}, {"$set": {"status": "rejected"}})
-        )
-        try:
-            await query.edit_message_text(f"❌ Rejected request from <code>{target_uid}</code>.", parse_mode="HTML")
-        except Exception:
-            pass
-        try:
-            await context.bot.send_message(chat_id=target_uid, text="❌ Payment verify nahi ho saki.")
-        except Exception:
-            pass
 
 
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -675,11 +857,59 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ----------------- MAIN -----------------
+async def maintenance_loop(application):
+    while True:
+        try:
+            await poll_pending_auto_payments(application)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"Auto-verify poll error: {exc}")
+        await asyncio.sleep(8)
+
+
+async def post_init(application):
+    global BOT_APP, BOT_LOOP
+    BOT_APP = application
+    BOT_LOOP = asyncio.get_running_loop()
+    await application.bot.set_my_commands([
+        BotCommand("start", "Start bot or open link"),
+        BotCommand("help", "Show all commands"),
+        BotCommand("genlink", "Create link for single item"),
+        BotCommand("batch", "Create batch link for multiple files"),
+        BotCommand("setprice", "Set price for a file or batch"),
+        BotCommand("unlock", "Manually grant access to a user"),
+    ])
+    application.bot_data["maintenance_task"] = application.create_task(
+        maintenance_loop(application), name="auto-verify-poll-loop"
+    )
+
+
+async def post_shutdown(application):
+    global BOT_APP, BOT_LOOP
+    BOT_APP = None
+    BOT_LOOP = None
+    task = application.bot_data.get("maintenance_task")
+    if task:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 def main():
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    app = ApplicationBuilder().token(TOKEN).concurrent_updates(8).build()
+    app = (
+        ApplicationBuilder()
+        .token(TOKEN)
+        .concurrent_updates(8)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
