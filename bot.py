@@ -988,6 +988,9 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ----------------- MAIN -----------------
 def main():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     async def maintenance_loop(application):
         last_cleanup = 0.0
         while True:
