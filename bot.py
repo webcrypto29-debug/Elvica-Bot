@@ -138,25 +138,22 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID") or "2065836523")
 UPI_ID = (os.environ.get("UPI_ID") or "8810588464@fam").strip()
 PAYEE_NAME = (os.environ.get("PAYEE_NAME") or "Elvica Store").strip()
 
-# Purana gateway URL puri tarah hata diya gaya hai; apna gateway URL yahan ya UPI_GATEWAY_URL env var mein set karein
 UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "").strip()
 PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "FAM_f9a515fd8607f12041ae6482d57b3f1604893ffd427eaa63").strip()
 UPI_WEBHOOK_SECRET = (os.environ.get("UPI_WEBHOOK_SECRET") or "").strip()
+
+PAID_STATUSES = {"paid", "completed", "success", "succeeded", "verified", "captured", "approved", "true", "1"}
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
 COMMANDS_HELP_TEXT = (
     "📌 <b>All Bot Commands:</b>\n"
-    "• /start — Start bot ya file/batch/pre-plan link open karein\n"
+    "• /start — Start bot ya file/batch link open karein\n"
     "• /help — Saari commands ki list dekhein\n"
     "• /genlink — Single file, photo, video ya text ka link banayein\n"
     "• /batch — Multiple files ka batch link banayein (start/finish ke liye /batch)\n"
-    "• /setprice &lt;id&gt; &lt;amount&gt; — File/batch/pre-plan ka price set karein (0 = free)\n"
-    "• /unlock &lt;user_id&gt; &lt;id&gt; — Kisi user ko item ya pre-plan ka access manually dein\n"
-    "• /newpreplan &lt;amount&gt; [title] — Naya Pre-Plan link banayein\n"
-    "• /prelist — Pre-plans aur paid buyers ki list dekhein\n"
-    "• /deliverpre &lt;pre_id&gt; — Pre-plan ID ke saath files collect karna shuru karein\n"
-    "• /donepre [pre_id] — Collect ki gayi files sab paid users ko bhejein"
+    "• /setprice &lt;id&gt; &lt;amount&gt; — File ya batch ka price set karein (0 = free)\n"
+    "• /unlock &lt;user_id&gt; &lt;id&gt; — Kisi user ko file ya batch ka access manually dein"
 )
 
 # ----------------- DATABASE SETUP -----------------
@@ -173,12 +170,9 @@ batch_col = db["batches"]
 users_col = db["users"]
 paid_access_col = db["paid_access"]
 payment_requests_col = db["payment_requests"]
-preplans_col = db["preplans"]
-preplan_buyers_col = db["preplan_buyers"]
 
 admin_states = {}
 batch_sessions = {}
-pre_delivery_sessions = {}
 
 
 def _resolve_bot(bot_or_ctx):
@@ -258,9 +252,6 @@ def item_exists(item_id: str):
     bdoc = batch_col.find_one({"_id": item_id})
     if bdoc:
         return "batch", bdoc
-    pdoc = preplans_col.find_one({"_id": item_id})
-    if pdoc:
-        return "preplan", pdoc
     return None, None
 
 
@@ -281,11 +272,6 @@ def get_item_title_and_price(item_id: str, item_type: str):
         if bdoc:
             title = clean_label(bdoc.get("title") or "", f"Batch ({item_id})", 45)
             price = bdoc.get("price")
-    elif item_type == "preplan":
-        pdoc = preplans_col.find_one({"_id": item_id})
-        if pdoc:
-            title = clean_label(pdoc.get("title") or "", f"Pre-Plan ({item_id})", 45)
-            price = pdoc.get("price")
 
     if price is None or price == "":
         price = None
@@ -304,9 +290,6 @@ def set_item_price_sync(item_id: str, price_val: float | None):
     if batch_col.find_one({"_id": item_id}):
         batch_col.update_one({"_id": item_id}, {"$set": {"price": price_val}})
         return "batch"
-    if preplans_col.find_one({"_id": item_id}):
-        preplans_col.update_one({"_id": item_id}, {"$set": {"price": 0.0 if price_val is None else price_val}})
-        return "preplan"
     return None
 
 
@@ -315,7 +298,7 @@ def has_paid_access(user_id: int, item_id: str) -> bool:
     return bool(doc and doc.get("granted") is not False)
 
 
-def grant_paid_access(user_id: int, item_id: str, item_type: str, user_tag: str = "", amount: float = 0.0):
+def grant_paid_access(user_id: int, item_id: str, item_type: str):
     paid_access_col.update_one(
         {"user_id": int(user_id), "item_id": str(item_id)},
         {
@@ -329,22 +312,6 @@ def grant_paid_access(user_id: int, item_id: str, item_type: str, user_tag: str 
         },
         upsert=True,
     )
-    if item_type == "preplan":
-        preplan_buyers_col.update_one(
-            {"pre_id": str(item_id), "user_id": int(user_id)},
-            {
-                "$set": {
-                    "pre_id": str(item_id),
-                    "user_id": int(user_id),
-                    "user_tag": user_tag or f"User {user_id}",
-                    "amount": float(amount or 0.0),
-                    "status": "paid",
-                    "paid_at": time.time(),
-                },
-                "$setOnInsert": {"delivered": False},
-            },
-            upsert=True,
-        )
 
 
 def build_upi_qr_image(amount: float, note: str, order_ref: str = "") -> io.BytesIO:
@@ -373,10 +340,22 @@ def _api_headers() -> dict:
     }
 
 
+def _extract_gateway_order_id(payload: dict, fallback_id: str) -> str:
+    if not isinstance(payload, dict):
+        return fallback_id
+    for container in (payload, payload.get("data"), payload.get("order"), payload.get("payment")):
+        if isinstance(container, dict):
+            for key in ("id", "order_id", "txn_id", "transaction_id", "reference_id"):
+                val = container.get(key)
+                if val is not None and str(val).strip():
+                    return str(val).strip()
+    return fallback_id
+
+
 def _http_gateway_request(method: str, path: str, json_payload: dict | None = None):
     base_clean = UPI_GATEWAY_URL.rstrip("/")
     if not base_clean or not PAY_API_KEY:
-        return None, {"code": "not_configured", "message": "Gateway URL not configured"}
+        return None, {"code": "not_configured", "message": "Gateway URL or API key not configured"}
     url = f"{base_clean}{path}"
     try:
         resp = requests.request(
@@ -384,37 +363,48 @@ def _http_gateway_request(method: str, path: str, json_payload: dict | None = No
             url=url,
             headers=_api_headers(),
             json=json_payload,
-            timeout=(3, 5),
+            timeout=(4, 8),
         )
-        data = resp.json() if resp.content else {}
+        raw_text = resp.text or ""
+        try:
+            data = resp.json() if raw_text.strip() else {}
+        except Exception:
+            return None, {"code": "invalid_json", "message": raw_text[:200]}
+
         if not isinstance(data, dict):
-            return None, {"code": "invalid_response", "message": "Invalid response"}
-        if isinstance(data.get("data"), dict):
-            outer = dict(data)
-            nested = dict(data["data"])
-            for k, v in outer.items():
-                if k not in ("data", "status") and k not in nested:
-                    nested[k] = v
-            data = nested
-        if resp.status_code >= 400 or data.get("error"):
-            return None, {"code": f"http_{resp.status_code}", "message": "Gateway error"}
+            return None, {"code": "invalid_response", "message": "Response is not a JSON object"}
+
+        if resp.status_code >= 400:
+            return None, {"code": f"http_{resp.status_code}", "message": str(data.get("message") or data.get("error") or raw_text[:200])}
+
         return data, None
     except Exception as e:
         return None, {"code": "network_error", "message": str(e)}
 
 
-def _gateway_payment_status(payload: dict) -> str:
+def _is_gateway_paid(payload: dict) -> bool:
     if not isinstance(payload, dict):
-        return ""
-    candidates = [payload.get("payment_status"), payload.get("order_status"), payload.get("status")]
-    for parent_key in ("payment", "order", "transaction"):
+        return False
+
+    containers = [payload]
+    for parent_key in ("data", "payment", "order", "transaction"):
         parent = payload.get(parent_key)
         if isinstance(parent, dict):
-            candidates.extend([parent.get("payment_status"), parent.get("status")])
-    for val in candidates:
-        if val is not None and str(val).strip():
-            return str(val).strip().lower()
-    return ""
+            containers.append(parent)
+            nested_data = parent.get("data")
+            if isinstance(nested_data, dict):
+                containers.append(nested_data)
+
+    for box in containers:
+        for field in ("payment_status", "order_status", "status", "txn_status"):
+            val = box.get(field)
+            if val is not None and str(val).strip().lower() in PAID_STATUSES:
+                return True
+        for bool_field in ("paid", "is_paid", "verified", "is_verified", "success"):
+            bval = box.get(bool_field)
+            if bval is True or str(bval).strip().lower() in {"true", "1", "yes"}:
+                return True
+    return False
 
 
 async def gw_create_order(amount: float, req_id: str, user_id: int, item_id: str):
@@ -427,7 +417,10 @@ async def gw_create_order(amount: float, req_id: str, user_id: int, item_id: str
 
 
 async def gw_get_order(order_ref: str):
-    return await asyncio.to_thread(_http_gateway_request, "GET", f"/orders/{order_ref}", None)
+    data, err = await asyncio.to_thread(_http_gateway_request, "GET", f"/orders/{order_ref}", None)
+    if err and err.get("code") == "http_404":
+        return await asyncio.to_thread(_http_gateway_request, "GET", f"/order/{order_ref}", None)
+    return data, err
 
 
 def verify_webhook_signature(raw_body: bytes, timestamp_header: str | None, signature_header: str | None) -> tuple[bool, str]:
@@ -468,57 +461,49 @@ async def auto_fulfill_payment_request(bot_or_ctx, req_doc: dict, gw_id: str = "
     bot = _resolve_bot(bot_or_ctx)
     req_id = req_doc["_id"]
     uid = int(req_doc["user_id"])
-    user_tag = req_doc.get("user_tag") or f"User {uid}"
-    amount = float(req_doc.get("amount") or 0.0)
     item_id = req_doc["item_id"]
     item_type = req_doc["item_type"]
 
     first_time = await asyncio.to_thread(_mark_request_paid_once_sync, req_id, gw_id)
-    await asyncio.to_thread(grant_paid_access, uid, item_id, item_type, user_tag, amount)
-
-    if item_type == "preplan":
-        pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": item_id}) or {}
-        ptitle = html.escape(pdoc.get("title") or item_id)
-        if first_time:
-            try:
-                await bot.send_message(
-                    chat_id=uid,
-                    text=(
-                        f"✅ <b>Payment Aa Chuki Hai!</b>\n"
-                        f"Pre-Plan: <b>{ptitle}</b> (<code>{html.escape(item_id)}</code>)\n"
-                        f"Aapka naam Pre-Plan list mein save ho gaya hai. Jaise hi files aayengi, aapko automatically mil jayengi!"
-                    ),
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-            if ADMIN_ID:
-                try:
-                    await bot.send_message(
-                        chat_id=ADMIN_ID,
-                        text=(
-                            f"💰 <b>Pre-Plan Payment Verified &amp; Saved</b>\n"
-                            f"Plan: <b>{ptitle}</b> (<code>{html.escape(item_id)}</code>)\n"
-                            f"User: {html.escape(user_tag)} (<code>{uid}</code>)\n"
-                            f"Amount: <code>{fmt_money(amount)}</code>"
-                        ),
-                        parse_mode="HTML",
-                    )
-                except Exception:
-                    pass
-        await send_requested_item_direct(bot, uid, item_id, item_type)
-        return True
+    await asyncio.to_thread(grant_paid_access, uid, item_id, item_type)
 
     if first_time:
         try:
             await bot.send_message(
                 chat_id=uid,
-                text="✅ Payment verified! Aapki file bheji ja rahi hai...",
+                text="✅ Payment auto-verified! Aapki file/batch bheji ja rahi hai...",
             )
         except Exception:
             pass
     await send_requested_item_direct(bot, uid, item_id, item_type)
     return True
+
+
+async def check_and_fulfill_single_request(bot_or_ctx, req_doc: dict) -> bool:
+    req_id = req_doc["_id"]
+    uid = int(req_doc["user_id"])
+    item_id = req_doc["item_id"]
+
+    if await asyncio.to_thread(has_paid_access, uid, item_id):
+        await auto_fulfill_payment_request(bot_or_ctx, req_doc, req_doc.get("gateway_order_id") or req_id)
+        return True
+
+    refs = []
+    for candidate in (req_doc.get("gateway_order_id"), req_id):
+        if candidate and str(candidate).strip() and str(candidate).strip() not in refs:
+            refs.append(str(candidate).strip())
+
+    for ref_id in refs:
+        data, err = await gw_get_order(ref_id)
+        if err:
+            print(f"Gateway check warning for {ref_id}: {err}")
+            continue
+        if _is_gateway_paid(data):
+            gw_id = _extract_gateway_order_id(data, ref_id)
+            await auto_fulfill_payment_request(bot_or_ctx, req_doc, gw_id)
+            return True
+
+    return False
 
 
 async def poll_pending_auto_payments(bot_or_ctx):
@@ -528,18 +513,11 @@ async def poll_pending_auto_payments(bot_or_ctx):
         lambda: list(
             payment_requests_col.find({"status": {"$in": ["awaiting_user_payment", "pending_auto"]}})
             .sort("created_at", 1)
-            .limit(15)
+            .limit(20)
         )
     )
     for doc in pending_docs:
-        ref_id = doc.get("gateway_order_id") or doc["_id"]
-        data, err = await gw_get_order(ref_id)
-        if err:
-            continue
-        st = _gateway_payment_status(data)
-        if st in ("paid", "completed", "success", "verified", "captured"):
-            gw_id = str((data or {}).get("id") or (data or {}).get("order_id") or ref_id)
-            await auto_fulfill_payment_request(bot_or_ctx, doc, gw_id)
+        await check_and_fulfill_single_request(bot_or_ctx, doc)
 
 
 async def handle_verified_webhook_event(app, raw_body: bytes, timestamp_hdr: str | None, sig_hdr: str | None):
@@ -573,9 +551,11 @@ async def send_upi_payment_box(
     gw_id = req_id
 
     if UPI_GATEWAY_URL and PAY_API_KEY:
-        gw_data, _ = await gw_create_order(float(price_val), req_id, uid, item_id)
-        if isinstance(gw_data, dict):
-            gw_id = str(gw_data.get("id") or gw_data.get("order_id") or req_id)
+        gw_data, gw_err = await gw_create_order(float(price_val), req_id, uid, item_id)
+        if gw_err:
+            print(f"Gateway create order warning for {req_id}: {gw_err}")
+        elif isinstance(gw_data, dict):
+            gw_id = _extract_gateway_order_id(gw_data, req_id)
 
     doc = {
         "_id": req_id,
@@ -592,21 +572,13 @@ async def send_upi_payment_box(
     }
     await asyncio.to_thread(payment_requests_col.insert_one, doc)
 
-    if item_type == "preplan":
-        caption = (
-            f"🎟️ <b>Pre-Plan Booking</b>\n"
-            f"📌 Ye ek <b>Pre-Plan</b> hai — abhi files ready nahi hain. Payment hote hi aapka naam list mein save ho jayega aur files aane par automatically mil jayengi.\n\n"
-            f"Plan: <b>{html.escape(title)}</b> (<code>{html.escape(item_id)}</code>)\n"
-            f"Amount: <code>{fmt_money(price_val)}</code>\n"
-            f"UPI ID: <code>{html.escape(UPI_ID)}</code>"
-        )
-    else:
-        caption = (
-            f"💳 <b>UPI Payment</b>\n"
-            f"Item: <b>{html.escape(title)}</b>\n"
-            f"Amount: <code>{fmt_money(price_val)}</code>\n"
-            f"UPI ID: <code>{html.escape(UPI_ID)}</code>"
-        )
+    caption = (
+        f"💳 <b>UPI Payment</b>\n"
+        f"Item: <b>{html.escape(title)}</b>\n"
+        f"Amount: <code>{fmt_money(price_val)}</code>\n"
+        f"UPI ID: <code>{html.escape(UPI_ID)}</code>\n\n"
+        f"Payment ke baad auto-verify hota hai. Turant check karne ke liye niche button dabayein:"
+    )
 
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Payment Done / Check", callback_data=f"chk_st:{req_id}")]
@@ -682,29 +654,6 @@ async def send_requested_item_direct(bot_or_ctx, user_id: int, item_id: str, ite
                 if doc:
                     await _send_single_file_doc(bot, user_id, doc)
                     await asyncio.sleep(0.08)
-    elif item_type == "preplan":
-        pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": item_id}) or {}
-        delivery_files = pdoc.get("delivery_files", [])
-        if not delivery_files:
-            try:
-                await bot.send_message(
-                    chat_id=user_id,
-                    text=(
-                        f"🎟️ Aapka Pre-Plan (<b>{html.escape(pdoc.get('title') or item_id)}</b>) list mein save hai!\n"
-                        f"Jaise hi files upload hongi, aapko automatically bhej di jayengi."
-                    ),
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
-            return
-        docs = await asyncio.to_thread(lambda: list(files_col.find({"_id": {"$in": delivery_files}})))
-        docs_by_id = {doc["_id"]: doc for doc in docs}
-        for f_id in delivery_files:
-            doc = docs_by_id.get(f_id)
-            if doc:
-                await _send_single_file_doc(bot, user_id, doc)
-                await asyncio.sleep(0.08)
 
 
 # ----------------- COMMANDS -----------------
@@ -726,26 +675,11 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     args = context.args if context.args else []
     if args and args[0] not in ("NO_PARAM", "None"):
-        raw_param = args[0]
-        base_id = raw_param.split("_", 1)[1] if raw_param.startswith("pre_") else raw_param.split("_")[0]
+        base_id = args[0].split("_")[0]
         item_type, _ = await asyncio.to_thread(item_exists, base_id)
         if item_type:
             title, price = await asyncio.to_thread(get_item_title_and_price, base_id, item_type)
             already_paid = await asyncio.to_thread(has_paid_access, uid, base_id)
-
-            if item_type == "preplan":
-                if already_paid:
-                    await asyncio.to_thread(
-                        grant_paid_access, uid, base_id, item_type, format_user_tag(user), float(price or 0.0)
-                    )
-                    await send_requested_item_direct(context, uid, base_id, item_type)
-                    return
-                if price is None or float(price) <= 0:
-                    await asyncio.to_thread(grant_paid_access, uid, base_id, item_type, format_user_tag(user), 0.0)
-                    await send_requested_item_direct(context, uid, base_id, item_type)
-                    return
-                await send_upi_payment_box(context, user, base_id, item_type, title, float(price))
-                return
 
             if already_paid or price is None or float(price) <= 0:
                 await send_requested_item_direct(context, uid, base_id, item_type)
@@ -756,7 +690,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await context.bot.send_message(
         chat_id=uid,
-        text=f"👋 <b>Welcome!</b> Apni file, batch ya pre-plan link open karein.\n\n{COMMANDS_HELP_TEXT}",
+        text=f"👋 <b>Welcome!</b> Apni file ya batch link open karein.\n\n{COMMANDS_HELP_TEXT}",
         parse_mode="HTML",
     )
 
@@ -784,7 +718,6 @@ async def genlink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     batch_sessions.pop(update.effective_user.id, None)
-    pre_delivery_sessions.pop(update.effective_user.id, None)
     admin_states[update.effective_user.id] = "WAITING_FOR_SINGLE_FILE"
     await update.message.reply_text("📥 File, photo, video ya text bhejein...")
 
@@ -813,7 +746,6 @@ async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     else:
         admin_states.pop(uid, None)
-        pre_delivery_sessions.pop(uid, None)
         batch_sessions[uid] = []
         await update.message.reply_text(
             "📦 <b>Batch Started!</b> Files bhejein aur finish karne ke liye dobara /batch likhein.",
@@ -846,7 +778,7 @@ async def setprice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     price_to_save = None if amt <= 0 else amt
     kind = await asyncio.to_thread(set_item_price_sync, item_id, price_to_save)
     if not kind:
-        await update.message.reply_text("❌ Yeh ID kisi file, batch ya pre-plan mein nahi mili.")
+        await update.message.reply_text("❌ Yeh ID kisi file ya batch mein nahi mili.")
         return
 
     if price_to_save is None:
@@ -877,223 +809,11 @@ async def unlock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Item ID nahi mili.")
         return
 
-    target_user_doc = await asyncio.to_thread(users_col.find_one, {"_id": target_uid}) or {}
-    tag = (
-        f"{target_user_doc.get('full_name')} (@{target_user_doc.get('username')})"
-        if target_user_doc.get("username") and target_user_doc.get("full_name")
-        else (f"@{target_user_doc.get('username')}" if target_user_doc.get("username") else f"User {target_uid}")
-    )
-    _, price_val = await asyncio.to_thread(get_item_title_and_price, item_id, itype)
-    await asyncio.to_thread(grant_paid_access, target_uid, item_id, itype, tag, float(price_val or 0.0))
-
-    if itype == "preplan":
-        await context.bot.send_message(
-            chat_id=target_uid,
-            text=(
-                f"✅ Aapki payment confirm ho gayi hai aur aapka naam Pre-Plan (<code>{html.escape(item_id)}</code>) list mein save ho gaya hai! "
-                f"Jaise hi files aayengi, aapko automatically mil jayengi."
-            ),
-            parse_mode="HTML",
-        )
+    await asyncio.to_thread(grant_paid_access, target_uid, item_id, itype)
     await send_requested_item_direct(context, target_uid, item_id, itype)
 
     await update.message.reply_text(
         f"✅ User <code>{target_uid}</code> ko <code>{html.escape(item_id)}</code> ka access de diya gaya hai.",
-        parse_mode="HTML",
-    )
-
-
-async def newpreplan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not is_admin(update.effective_user.id):
-        return
-    args = context.args or []
-    if not args:
-        await update.message.reply_text(
-            "Usage: <code>/newpreplan &lt;amount&gt; [title]</code>\n"
-            "Example: <code>/newpreplan 49 Upcoming Movie Pack</code>",
-            parse_mode="HTML",
-        )
-        return
-    try:
-        amt = float(args[0].strip())
-        if amt < 0:
-            raise ValueError()
-    except ValueError:
-        await update.message.reply_text("⚠️ Sahi amount daalein (jaise `49`).")
-        return
-
-    pre_id = f"PRE-{uuid.uuid4().hex[:6].upper()}"
-    raw_title = " ".join(args[1:]).strip() if len(args) > 1 else f"Pre-Plan {pre_id}"
-    title = clean_label(raw_title, f"Pre-Plan {pre_id}", 50)
-    bot_user = BOT_USERNAME or (await context.bot.get_me()).username
-
-    await asyncio.to_thread(
-        preplans_col.insert_one,
-        {
-            "_id": pre_id,
-            "title": title,
-            "price": float(amt),
-            "created_at": time.time(),
-            "delivery_files": [],
-        },
-    )
-    link = f"https://t.me/{bot_user}?start=pre_{pre_id}"
-    await update.message.reply_text(
-        f"🎟️ <b>Pre-Plan Link Created!</b>\n"
-        f"Plan: <b>{html.escape(title)}</b>\n"
-        f"Amount: <code>{fmt_money(amt)}</code>\n"
-        f"Pre-Plan ID: <code>{pre_id}</code>\n"
-        f"Link: <code>{link}</code>\n\n"
-        f"Files aane par delivery ke liye:\n"
-        f"1. <code>/deliverpre {pre_id}</code>\n"
-        f"2. Files/videos/photos bhejein\n"
-        f"3. <code>/donepre</code>",
-        parse_mode="HTML",
-    )
-
-
-async def prelist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not is_admin(update.effective_user.id):
-        return
-    plans = await asyncio.to_thread(lambda: list(preplans_col.find({}).sort("created_at", -1).limit(15)))
-    if not plans:
-        await update.message.reply_text("📭 Abhi koi Pre-Plan nahi bana hai.")
-        return
-
-    lines = ["📋 <b>Pre-Plans &amp; Paid Buyers:</b>\n"]
-    for p in plans:
-        pid = p["_id"]
-        ptitle = html.escape(p.get("title") or pid)
-        pprice = fmt_money(p.get("price", 0))
-        buyers = await asyncio.to_thread(
-            lambda: list(preplan_buyers_col.find({"pre_id": pid, "status": "paid"}))
-        )
-        buyer_names = ", ".join(html.escape(b.get("user_tag") or str(b.get("user_id"))) for b in buyers[:8])
-        if len(buyers) > 8:
-            buyer_names += f" +{len(buyers) - 8} more"
-        lines.append(
-            f"• <code>{pid}</code> — <b>{ptitle}</b> ({pprice})\n"
-            f"  Paid Users: <b>{len(buyers)}</b>"
-            + (f" ({buyer_names})" if buyer_names else "")
-        )
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-
-async def deliverpre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not is_admin(update.effective_user.id):
-        return
-    uid = update.effective_user.id
-    args = context.args or []
-    if not args:
-        await update.message.reply_text("Usage: <code>/deliverpre &lt;pre_id&gt;</code>", parse_mode="HTML")
-        return
-
-    pre_id = args[0].strip()
-    pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": pre_id})
-    if not pdoc:
-        await update.message.reply_text("❌ Yeh Pre-Plan ID nahi mili. `/prelist` se sahi ID check karein.")
-        return
-
-    buyers = await asyncio.to_thread(
-        lambda: list(preplan_buyers_col.find({"pre_id": pre_id, "status": "paid"}))
-    )
-    admin_states.pop(uid, None)
-    batch_sessions.pop(uid, None)
-    pre_delivery_sessions[uid] = {"pre_id": pre_id, "file_ids": []}
-    await update.message.reply_text(
-        f"📤 <b>Pre-Plan Delivery Mode Started:</b> <code>{html.escape(pre_id)}</code>\n"
-        f"Paid Users Saved: <b>{len(buyers)}</b>\n\n"
-        f"Ab movies/files/photos/videos/text bhejein, aur sab paid users ko bhejne ke liye <code>/donepre</code> likhein.",
-        parse_mode="HTML",
-    )
-
-
-async def donepre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not is_admin(update.effective_user.id):
-        return
-    uid = update.effective_user.id
-    args = context.args or []
-    sess = pre_delivery_sessions.pop(uid, None)
-
-    if sess:
-        pre_id = sess["pre_id"]
-        target_file_ids = sess["file_ids"]
-    elif args:
-        pre_id = args[0].strip()
-        pdoc_check = await asyncio.to_thread(preplans_col.find_one, {"_id": pre_id})
-        if not pdoc_check:
-            await update.message.reply_text("❌ Yeh Pre-Plan ID nahi mili.")
-            return
-        target_file_ids = list(pdoc_check.get("delivery_files") or [])
-    else:
-        await update.message.reply_text(
-            "⚠️ Pehle <code>/deliverpre &lt;pre_id&gt;</code> se files bhejein, ya <code>/donepre &lt;pre_id&gt;</code> likhein.",
-            parse_mode="HTML",
-        )
-        return
-
-    if not target_file_ids:
-        await update.message.reply_text("❌ Bhejne ke liye koi file nahi mili.")
-        return
-
-    pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": pre_id}) or {}
-    existing_files = list(pdoc.get("delivery_files") or [])
-    merged_files = existing_files + [fid for fid in target_file_ids if fid not in existing_files]
-    await asyncio.to_thread(
-        lambda: preplans_col.update_one({"_id": pre_id}, {"$set": {"delivery_files": merged_files}})
-    )
-
-    buyers = await asyncio.to_thread(
-        lambda: list(preplan_buyers_col.find({"pre_id": pre_id, "status": "paid"}))
-    )
-    if not buyers:
-        await update.message.reply_text(
-            f"✅ Files <code>{html.escape(pre_id)}</code> mein save ho gayi hain, lekin abhi koi paid user list mein nahi hai.",
-            parse_mode="HTML",
-        )
-        return
-
-    status_msg = await update.message.reply_text(
-        f"⏳ <b>{len(buyers)}</b> paid users ko files bheji ja rahi hain...",
-        parse_mode="HTML",
-    )
-
-    docs = await asyncio.to_thread(lambda: list(files_col.find({"_id": {"$in": target_file_ids}})))
-    docs_by_id = {d["_id"]: d for d in docs}
-    sent_count = 0
-    failed_count = 0
-
-    for b in buyers:
-        b_uid = int(b["user_id"])
-        try:
-            await context.bot.send_message(
-                chat_id=b_uid,
-                text=(
-                    f"🎬 <b>Aapke Pre-Plan ({html.escape(pdoc.get('title') or pre_id)}) ki files aa gayi hain!</b>"
-                ),
-                parse_mode="HTML",
-            )
-            for fid in target_file_ids:
-                fdoc = docs_by_id.get(fid)
-                if fdoc:
-                    await _send_single_file_doc(context, b_uid, fdoc)
-                    await asyncio.sleep(0.08)
-            await asyncio.to_thread(
-                lambda u=b_uid: preplan_buyers_col.update_one(
-                    {"pre_id": pre_id, "user_id": u},
-                    {"$set": {"delivered": True, "delivered_at": time.time()}},
-                )
-            )
-            sent_count += 1
-        except Exception:
-            failed_count += 1
-        await asyncio.sleep(0.1)
-
-    await status_msg.edit_text(
-        f"🎉 <b>Pre-Plan Delivery Complete!</b>\n"
-        f"Plan ID: <code>{html.escape(pre_id)}</code>\n"
-        f"Delivered To: <b>{sent_count}</b> users\n"
-        f"Failed: <b>{failed_count}</b>",
         parse_mode="HTML",
     )
 
@@ -1117,21 +837,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not req_doc or int(req_doc.get("user_id", 0)) != int(uid):
             return
 
-        if await asyncio.to_thread(has_paid_access, uid, req_doc["item_id"]):
-            await auto_fulfill_payment_request(context, req_doc, req_doc.get("gateway_order_id") or req_id)
-            return
-
-        ref_id = req_doc.get("gateway_order_id") or req_id
-        gw_data, err = await gw_get_order(ref_id)
-        if not err and _gateway_payment_status(gw_data) in ("paid", "completed", "success", "verified", "captured"):
-            gw_id = str((gw_data or {}).get("id") or (gw_data or {}).get("order_id") or ref_id)
-            await auto_fulfill_payment_request(context, req_doc, gw_id)
-            return
-
-        await context.bot.send_message(
-            chat_id=uid,
-            text="⏳ Gateway se abhi payment confirmation nahi aayi hai. Payment complete hone ke baad thodi der mein dobara check karein.",
-        )
+        verified = await check_and_fulfill_single_request(context, req_doc)
+        if not verified:
+            await context.bot.send_message(
+                chat_id=uid,
+                text="⏳ Gateway se abhi payment confirmation nahi aayi hai. Payment complete hone ke baad thodi der mein dobara check karein.",
+            )
 
 
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1158,15 +869,6 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         unique_id, _ = await save_message_as_file_doc(msg)
         batch_sessions[uid].append(unique_id)
         await msg.reply_text(f"➕ Item #{len(batch_sessions[uid])} added to batch.")
-        return
-
-    if uid in pre_delivery_sessions:
-        unique_id, _ = await save_message_as_file_doc(msg)
-        pre_delivery_sessions[uid]["file_ids"].append(unique_id)
-        await msg.reply_text(
-            f"➕ Delivery file #{len(pre_delivery_sessions[uid]['file_ids'])} queued for <code>{html.escape(pre_delivery_sessions[uid]['pre_id'])}</code>. Sab bhejne ke baad <code>/donepre</code> likhein.",
-            parse_mode="HTML",
-        )
 
 
 # ----------------- MAIN -----------------
@@ -1200,10 +902,6 @@ async def post_init(application):
             BotCommand("batch", "Create batch link for multiple files"),
             BotCommand("setprice", "Set price for a file or batch"),
             BotCommand("unlock", "Manually grant access to a user"),
-            BotCommand("newpreplan", "Create a pre-plan payment link"),
-            BotCommand("prelist", "List pre-plans and paid buyers"),
-            BotCommand("deliverpre", "Start sending files for a pre-plan"),
-            BotCommand("donepre", "Deliver queued pre-plan files to paid users"),
         ])
     except Exception as exc:
         print(f"set_my_commands warning: {exc}")
@@ -1252,10 +950,6 @@ def register_handlers(app):
     app.add_handler(CommandHandler("batch", batch_cmd))
     app.add_handler(CommandHandler("setprice", setprice_cmd))
     app.add_handler(CommandHandler("unlock", unlock_cmd))
-    app.add_handler(CommandHandler("newpreplan", newpreplan_cmd))
-    app.add_handler(CommandHandler("prelist", prelist_cmd))
-    app.add_handler(CommandHandler("deliverpre", deliverpre_cmd))
-    app.add_handler(CommandHandler("donepre", donepre_cmd))
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.ALL & (~filters.COMMAND), handle_messages))
 
