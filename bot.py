@@ -17,7 +17,7 @@ import requests
 from datetime import timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
-from telegram.error import RetryAfter, TimedOut
+from telegram.error import RetryAfter, TimedOut, Conflict
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
 )
@@ -751,8 +751,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             {"$set": {"username": (user.username or "").lower(), "full_name": user.full_name or ""}},
             upsert=True,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"DB user save warning: {exc}")
 
     args = context.args if context.args else []
     if args and args[0] not in ("NO_PARAM", "None"):
@@ -1076,6 +1076,11 @@ async def post_init(application):
     BOT_APP = application
     BOT_LOOP = asyncio.get_running_loop()
     try:
+        await application.bot.delete_webhook(drop_pending_updates=True)
+    except Exception as exc:
+        print(f"delete_webhook warning: {exc}")
+
+    try:
         await application.bot.set_my_commands([
             BotCommand("start", "Start bot or open link"),
             BotCommand("help", "Show all commands"),
@@ -1142,6 +1147,9 @@ def main():
             register_handlers(app)
             print("Bot started.")
             app.run_polling(drop_pending_updates=True, close_loop=False)
+        except Conflict as exc:
+            print(f"Bot Conflict (another instance with same BOT_TOKEN is running): {exc}. Retrying in 5s...")
+            time.sleep(5)
         except Exception as exc:
             print(f"Bot polling stopped unexpectedly: {exc}. Restarting in 3s...")
             time.sleep(3)
