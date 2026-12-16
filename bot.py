@@ -471,7 +471,7 @@ async def auto_fulfill_payment_request(bot_or_ctx, req_doc: dict, gw_id: str = "
         try:
             await bot.send_message(
                 chat_id=uid,
-                text="✅ Payment auto-verified! Aapki file/batch bheji ja rahi hai...",
+                text="✅ Payment confirm ho gayi hai! Aapki file/batch bheji ja rahi hai...",
             )
         except Exception:
             pass
@@ -488,6 +488,9 @@ async def check_and_fulfill_single_request(bot_or_ctx, req_doc: dict) -> bool:
         await auto_fulfill_payment_request(bot_or_ctx, req_doc, req_doc.get("gateway_order_id") or req_id)
         return True
 
+    if not UPI_GATEWAY_URL or not PAY_API_KEY:
+        return False
+
     refs = []
     for candidate in (req_doc.get("gateway_order_id"), req_id):
         if candidate and str(candidate).strip() and str(candidate).strip() not in refs:
@@ -496,7 +499,6 @@ async def check_and_fulfill_single_request(bot_or_ctx, req_doc: dict) -> bool:
     for ref_id in refs:
         data, err = await gw_get_order(ref_id)
         if err:
-            print(f"Gateway check warning for {ref_id}: {err}")
             continue
         if _is_gateway_paid(data):
             gw_id = _extract_gateway_order_id(data, ref_id)
@@ -551,10 +553,8 @@ async def send_upi_payment_box(
     gw_id = req_id
 
     if UPI_GATEWAY_URL and PAY_API_KEY:
-        gw_data, gw_err = await gw_create_order(float(price_val), req_id, uid, item_id)
-        if gw_err:
-            print(f"Gateway create order warning for {req_id}: {gw_err}")
-        elif isinstance(gw_data, dict):
+        gw_data, _ = await gw_create_order(float(price_val), req_id, uid, item_id)
+        if isinstance(gw_data, dict):
             gw_id = _extract_gateway_order_id(gw_data, req_id)
 
     doc = {
@@ -577,11 +577,11 @@ async def send_upi_payment_box(
         f"Item: <b>{html.escape(title)}</b>\n"
         f"Amount: <code>{fmt_money(price_val)}</code>\n"
         f"UPI ID: <code>{html.escape(UPI_ID)}</code>\n\n"
-        f"Payment ke baad auto-verify hota hai. Turant check karne ke liye niche button dabayein:"
+        f"Payment ke baad status check karne ke liye niche <b>Check Status</b> dabayein:"
     )
 
     kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Payment Done / Check", callback_data=f"chk_st:{req_id}")]
+        [InlineKeyboardButton("🔍 Check Status", callback_data=f"chk_st:{req_id}")]
     ])
 
     qr_buf = await asyncio.to_thread(build_upi_qr_image, float(price_val), title, req_id)
@@ -841,7 +841,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not verified:
             await context.bot.send_message(
                 chat_id=uid,
-                text="⏳ Gateway se abhi payment confirmation nahi aayi hai. Payment complete hone ke baad thodi der mein dobara check karein.",
+                text="⏳ Status check ho raha hai. Payment complete hone ke baad thodi der mein dobara Check Status dabayein.",
             )
 
 
