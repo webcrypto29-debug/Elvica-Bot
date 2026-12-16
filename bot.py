@@ -13,7 +13,7 @@ import pymongo
 import dns.resolver
 import qrcode
 import requests
-from datetime import datetime, timezone, timedelta
+from datetime import timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import (
@@ -138,8 +138,9 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID") or "2065836523")
 UPI_ID = (os.environ.get("UPI_ID") or "8810588464@fam").strip()
 PAYEE_NAME = (os.environ.get("PAYEE_NAME") or "Elvica Store").strip()
 
-UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "https://sukiuspanelshop.vipsite.in/v1").strip()
-PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "fam_033b59e4dd2939d03fda4cc662bde81606568e79").strip()
+# Purana gateway URL puri tarah hata diya gaya hai; apna gateway URL yahan ya UPI_GATEWAY_URL env var mein set karein
+UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "").strip()
+PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "FAM_f9a515fd8607f12041ae6482d57b3f1604893ffd427eaa63").strip()
 UPI_WEBHOOK_SECRET = (os.environ.get("UPI_WEBHOOK_SECRET") or "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -180,6 +181,12 @@ batch_sessions = {}
 pre_delivery_sessions = {}
 
 
+def _resolve_bot(bot_or_ctx):
+    if hasattr(bot_or_ctx, "bot"):
+        return bot_or_ctx.bot
+    return bot_or_ctx
+
+
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID != 0 and int(user_id) == int(ADMIN_ID)
 
@@ -210,6 +217,38 @@ def format_user_tag(user) -> str:
     if user.username:
         return f"@{user.username}"
     return name if name else f"User {user.id}"
+
+
+async def save_message_as_file_doc(msg) -> tuple[str, str]:
+    unique_id = str(uuid.uuid4())[:8]
+    item_type, file_id = "text", None
+    if msg.document:
+        item_type, file_id = "document", msg.document.file_id
+    elif msg.video:
+        item_type, file_id = "video", msg.video.file_id
+    elif msg.photo:
+        item_type, file_id = "photo", msg.photo[-1].file_id
+    elif msg.text:
+        item_type = "text"
+
+    title = clean_label(
+        msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "",
+        unique_id,
+        50,
+    )
+    await asyncio.to_thread(
+        files_col.insert_one,
+        {
+            "_id": unique_id,
+            "title": title,
+            "price": None,
+            "item_type": item_type,
+            "file_id": file_id,
+            "caption": msg.caption or "",
+            "text": msg.text or "",
+        },
+    )
+    return unique_id, title
 
 
 def item_exists(item_id: str):
@@ -337,7 +376,7 @@ def _api_headers() -> dict:
 def _http_gateway_request(method: str, path: str, json_payload: dict | None = None):
     base_clean = UPI_GATEWAY_URL.rstrip("/")
     if not base_clean or not PAY_API_KEY:
-        return None, {"code": "not_configured", "message": "Gateway not configured"}
+        return None, {"code": "not_configured", "message": "Gateway URL not configured"}
     url = f"{base_clean}{path}"
     try:
         resp = requests.request(
@@ -425,7 +464,8 @@ def _mark_request_paid_once_sync(req_id: str, gw_id: str = ""):
     return updated is not None
 
 
-async def auto_fulfill_payment_request(context: ContextTypes.DEFAULT_TYPE, req_doc: dict, gw_id: str = ""):
+async def auto_fulfill_payment_request(bot_or_ctx, req_doc: dict, gw_id: str = ""):
+    bot = _resolve_bot(bot_or_ctx)
     req_id = req_doc["_id"]
     uid = int(req_doc["user_id"])
     user_tag = req_doc.get("user_tag") or f"User {uid}"
@@ -441,7 +481,7 @@ async def auto_fulfill_payment_request(context: ContextTypes.DEFAULT_TYPE, req_d
         ptitle = html.escape(pdoc.get("title") or item_id)
         if first_time:
             try:
-                await context.bot.send_message(
+                await bot.send_message(
                     chat_id=uid,
                     text=(
                         f"✅ <b>Payment Aa Chuki Hai!</b>\n"
@@ -454,7 +494,7 @@ async def auto_fulfill_payment_request(context: ContextTypes.DEFAULT_TYPE, req_d
                 pass
             if ADMIN_ID:
                 try:
-                    await context.bot.send_message(
+                    await bot.send_message(
                         chat_id=ADMIN_ID,
                         text=(
                             f"💰 <b>Pre-Plan Payment Verified &amp; Saved</b>\n"
@@ -466,27 +506,27 @@ async def auto_fulfill_payment_request(context: ContextTypes.DEFAULT_TYPE, req_d
                     )
                 except Exception:
                     pass
-        await send_requested_item_direct(context, uid, item_id, item_type)
+        await send_requested_item_direct(bot, uid, item_id, item_type)
         return True
 
     if first_time:
         try:
-            await context.bot.send_message(
+            await bot.send_message(
                 chat_id=uid,
                 text="✅ Payment verified! Aapki file bheji ja rahi hai...",
             )
         except Exception:
             pass
-    await send_requested_item_direct(context, uid, item_id, item_type)
+    await send_requested_item_direct(bot, uid, item_id, item_type)
     return True
 
 
-async def poll_pending_auto_payments(context: ContextTypes.DEFAULT_TYPE):
+async def poll_pending_auto_payments(bot_or_ctx):
     if not UPI_GATEWAY_URL or not PAY_API_KEY:
         return
     pending_docs = await asyncio.to_thread(
         lambda: list(
-            payment_requests_col.find({"status": {"$in": ["awaiting_user_payment", "pending_auto", "manual_requested"]}})
+            payment_requests_col.find({"status": {"$in": ["awaiting_user_payment", "pending_auto"]}})
             .sort("created_at", 1)
             .limit(15)
         )
@@ -499,10 +539,10 @@ async def poll_pending_auto_payments(context: ContextTypes.DEFAULT_TYPE):
         st = _gateway_payment_status(data)
         if st in ("paid", "completed", "success", "verified", "captured"):
             gw_id = str((data or {}).get("id") or (data or {}).get("order_id") or ref_id)
-            await auto_fulfill_payment_request(context, doc, gw_id)
+            await auto_fulfill_payment_request(bot_or_ctx, doc, gw_id)
 
 
-async def handle_verified_webhook_event(context: ContextTypes.DEFAULT_TYPE, raw_body: bytes, timestamp_hdr: str | None, sig_hdr: str | None):
+async def handle_verified_webhook_event(app, raw_body: bytes, timestamp_hdr: str | None, sig_hdr: str | None):
     ok, reason = verify_webhook_signature(raw_body, timestamp_hdr, sig_hdr)
     if not ok:
         return False, reason
@@ -516,7 +556,7 @@ async def handle_verified_webhook_event(context: ContextTypes.DEFAULT_TYPE, raw_
             )
         )
         if doc:
-            await auto_fulfill_payment_request(context, doc, str(payload.get("id") or order_ref))
+            await auto_fulfill_payment_request(app.bot, doc, str(payload.get("id") or order_ref))
     return True, "OK"
 
 
@@ -569,10 +609,7 @@ async def send_upi_payment_box(
         )
 
     kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✅ Payment Done / Check", callback_data=f"chk_st:{req_id}"),
-            InlineKeyboardButton("📝 Manual Request", callback_data=f"man_req:{req_id}"),
-        ]
+        [InlineKeyboardButton("✅ Payment Done / Check", callback_data=f"chk_st:{req_id}")]
     ])
 
     qr_buf = await asyncio.to_thread(build_upi_qr_image, float(price_val), title, req_id)
@@ -594,7 +631,8 @@ async def send_upi_payment_box(
 
 
 # ----------------- FILE DELIVERY -----------------
-async def _send_single_file_doc(context, user_id: int, doc: dict) -> bool:
+async def _send_single_file_doc(bot_or_ctx, user_id: int, doc: dict) -> bool:
+    bot = _resolve_bot(bot_or_ctx)
     itype = (doc.get("item_type") or "").lower()
     orig_cap = doc.get("caption") or None
     file_id = doc.get("file_id")
@@ -603,27 +641,28 @@ async def _send_single_file_doc(context, user_id: int, doc: dict) -> bool:
         txt_val = doc.get("text") or ""
         if not txt_val:
             return False
-        await context.bot.send_message(chat_id=user_id, text=txt_val)
+        await bot.send_message(chat_id=user_id, text=txt_val)
     elif itype == "photo":
         if not file_id:
             return False
-        await context.bot.send_photo(chat_id=user_id, photo=file_id, caption=orig_cap)
+        await bot.send_photo(chat_id=user_id, photo=file_id, caption=orig_cap)
     elif itype == "video":
         if not file_id:
             return False
-        await context.bot.send_video(chat_id=user_id, video=file_id, caption=orig_cap)
+        await bot.send_video(chat_id=user_id, video=file_id, caption=orig_cap)
     else:
         if not file_id:
             return False
-        await context.bot.send_document(chat_id=user_id, document=file_id, caption=orig_cap)
+        await bot.send_document(chat_id=user_id, document=file_id, caption=orig_cap)
     return True
 
 
-async def send_requested_item_direct(context, user_id: int, item_id: str, item_type: str):
+async def send_requested_item_direct(bot_or_ctx, user_id: int, item_id: str, item_type: str):
+    bot = _resolve_bot(bot_or_ctx)
     exists_type, _ = await asyncio.to_thread(item_exists, item_id)
     if not exists_type:
         try:
-            await context.bot.send_message(chat_id=user_id, text="⚠️ Yeh file ya batch ab available nahi hai.")
+            await bot.send_message(chat_id=user_id, text="⚠️ Yeh file ya batch ab available nahi hai.")
         except Exception:
             pass
         return
@@ -631,7 +670,7 @@ async def send_requested_item_direct(context, user_id: int, item_id: str, item_t
     if item_type == "single":
         doc = await asyncio.to_thread(files_col.find_one, {"_id": item_id})
         if doc:
-            await _send_single_file_doc(context, user_id, doc)
+            await _send_single_file_doc(bot, user_id, doc)
     elif item_type == "batch":
         batch_doc = await asyncio.to_thread(batch_col.find_one, {"_id": item_id})
         if batch_doc:
@@ -641,14 +680,14 @@ async def send_requested_item_direct(context, user_id: int, item_id: str, item_t
             for f_id in file_ids:
                 doc = docs_by_id.get(f_id)
                 if doc:
-                    await _send_single_file_doc(context, user_id, doc)
+                    await _send_single_file_doc(bot, user_id, doc)
                     await asyncio.sleep(0.08)
     elif item_type == "preplan":
         pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": item_id}) or {}
         delivery_files = pdoc.get("delivery_files", [])
         if not delivery_files:
             try:
-                await context.bot.send_message(
+                await bot.send_message(
                     chat_id=user_id,
                     text=(
                         f"🎟️ Aapka Pre-Plan (<b>{html.escape(pdoc.get('title') or item_id)}</b>) list mein save hai!\n"
@@ -664,7 +703,7 @@ async def send_requested_item_direct(context, user_id: int, item_id: str, item_t
         for f_id in delivery_files:
             doc = docs_by_id.get(f_id)
             if doc:
-                await _send_single_file_doc(context, user_id, doc)
+                await _send_single_file_doc(bot, user_id, doc)
                 await asyncio.sleep(0.08)
 
 
@@ -735,34 +774,7 @@ async def genlink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_user = BOT_USERNAME or (await context.bot.get_me()).username
 
     if msg:
-        unique_id = str(uuid.uuid4())[:8]
-        item_type, file_id = "text", None
-        if msg.document:
-            item_type, file_id = "document", msg.document.file_id
-        elif msg.video:
-            item_type, file_id = "video", msg.video.file_id
-        elif msg.photo:
-            item_type, file_id = "photo", msg.photo[-1].file_id
-        elif msg.text:
-            item_type = "text"
-
-        title = clean_label(
-            msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "",
-            unique_id,
-            50,
-        )
-        await asyncio.to_thread(
-            files_col.insert_one,
-            {
-                "_id": unique_id,
-                "title": title,
-                "price": None,
-                "item_type": item_type,
-                "file_id": file_id,
-                "caption": msg.caption or "",
-                "text": msg.text or "",
-            },
-        )
+        unique_id, title = await save_message_as_file_doc(msg)
         await update.message.reply_text(
             f"✅ <b>Link Created:</b> {html.escape(title)}\n"
             f"<b>ID:</b> <code>{unique_id}</code>\n"
@@ -883,9 +895,7 @@ async def unlock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ),
             parse_mode="HTML",
         )
-        await send_requested_item_direct(context, target_uid, item_id, itype)
-    else:
-        await send_requested_item_direct(context, target_uid, item_id, itype)
+    await send_requested_item_direct(context, target_uid, item_id, itype)
 
     await update.message.reply_text(
         f"✅ User <code>{target_uid}</code> ko <code>{html.escape(item_id)}</code> ka access de diya gaya hai.",
@@ -1118,57 +1128,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await auto_fulfill_payment_request(context, req_doc, gw_id)
             return
 
-        if req_doc.get("item_type") == "preplan":
-            await context.bot.send_message(
-                chat_id=uid,
-                text=(
-                    "⏳ Gateway se abhi payment confirmation nahi aayi hai. Agar aapne UPI payment kar diya hai toh "
-                    "<b>Manual Request</b> dabayein taaki admin turant aapka naam Pre-Plan list mein add kar sake."
-                ),
-                parse_mode="HTML",
-            )
-        else:
-            await context.bot.send_message(
-                chat_id=uid,
-                text="⏳ Gateway se abhi payment confirmation nahi aayi hai. Payment complete hone ke baad dobara check karein ya Manual Request dabayein.",
-            )
-        return
-
-    if data.startswith("man_req:"):
-        req_id = data.split(":", 1)[1].strip()
-        req_doc = await asyncio.to_thread(lambda: payment_requests_col.find_one({"_id": req_id}))
-        if not req_doc or int(req_doc.get("user_id", 0)) != int(uid):
-            return
-
-        if await asyncio.to_thread(has_paid_access, uid, req_doc["item_id"]):
-            await auto_fulfill_payment_request(context, req_doc, req_doc.get("gateway_order_id") or req_id)
-            return
-
-        await asyncio.to_thread(
-            lambda: payment_requests_col.update_one({"_id": req_id}, {"$set": {"status": "manual_requested"}})
-        )
         await context.bot.send_message(
             chat_id=uid,
-            text="📝 Aapki payment request admin ko bhej di gayi hai. Confirm hote hi aapka naam list mein save ho jayega.",
+            text="⏳ Gateway se abhi payment confirmation nahi aayi hai. Payment complete hone ke baad thodi der mein dobara check karein.",
         )
-
-        if ADMIN_ID:
-            admin_text = (
-                f"📝 <b>Manual Payment Request</b>\n"
-                f"User: {html.escape(req_doc.get('user_tag') or str(uid))} (<code>{uid}</code>)\n"
-                f"Item: <b>{html.escape(req_doc.get('item_title') or req_doc['item_id'])}</b> (<code>{html.escape(req_doc['item_id'])}</code>)\n"
-                f"Amount: <code>{fmt_money(req_doc.get('amount', 0))}</code>\n"
-                f"UPI ID: <code>{html.escape(req_doc.get('upi_id') or UPI_ID)}</code>\n"
-                f"Approve / Add to List: <code>/unlock {uid} {html.escape(req_doc['item_id'])}</code>"
-            )
-            try:
-                await context.bot.send_message(
-                    chat_id=ADMIN_ID,
-                    text=admin_text,
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
 
 
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1179,35 +1142,8 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(uid):
         return
 
-    item_type, file_id = "text", None
-    if msg.document:
-        item_type, file_id = "document", msg.document.file_id
-    elif msg.video:
-        item_type, file_id = "video", msg.video.file_id
-    elif msg.photo:
-        item_type, file_id = "photo", msg.photo[-1].file_id
-    elif msg.text:
-        item_type = "text"
-
     if admin_states.get(uid) == "WAITING_FOR_SINGLE_FILE":
-        unique_id = str(uuid.uuid4())[:8]
-        title = clean_label(
-            msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "",
-            unique_id,
-            50,
-        )
-        await asyncio.to_thread(
-            files_col.insert_one,
-            {
-                "_id": unique_id,
-                "title": title,
-                "price": None,
-                "item_type": item_type,
-                "file_id": file_id,
-                "caption": msg.caption or "",
-                "text": msg.text or "",
-            },
-        )
+        unique_id, title = await save_message_as_file_doc(msg)
         admin_states.pop(uid, None)
         bot_user = BOT_USERNAME or (await context.bot.get_me()).username
         await msg.reply_text(
@@ -1219,47 +1155,13 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if uid in batch_sessions:
-        unique_id = str(uuid.uuid4())[:8]
-        title = clean_label(
-            msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "",
-            unique_id,
-            50,
-        )
-        await asyncio.to_thread(
-            files_col.insert_one,
-            {
-                "_id": unique_id,
-                "title": title,
-                "price": None,
-                "item_type": item_type,
-                "file_id": file_id,
-                "caption": msg.caption or "",
-                "text": msg.text or "",
-            },
-        )
+        unique_id, _ = await save_message_as_file_doc(msg)
         batch_sessions[uid].append(unique_id)
         await msg.reply_text(f"➕ Item #{len(batch_sessions[uid])} added to batch.")
         return
 
     if uid in pre_delivery_sessions:
-        unique_id = str(uuid.uuid4())[:8]
-        title = clean_label(
-            msg.caption or msg.text or (msg.document.file_name if msg.document else "") or "",
-            unique_id,
-            50,
-        )
-        await asyncio.to_thread(
-            files_col.insert_one,
-            {
-                "_id": unique_id,
-                "title": title,
-                "price": None,
-                "item_type": item_type,
-                "file_id": file_id,
-                "caption": msg.caption or "",
-                "text": msg.text or "",
-            },
-        )
+        unique_id, _ = await save_message_as_file_doc(msg)
         pre_delivery_sessions[uid]["file_ids"].append(unique_id)
         await msg.reply_text(
             f"➕ Delivery file #{len(pre_delivery_sessions[uid]['file_ids'])} queued for <code>{html.escape(pre_delivery_sessions[uid]['pre_id'])}</code>. Sab bhejne ke baad <code>/donepre</code> likhein.",
