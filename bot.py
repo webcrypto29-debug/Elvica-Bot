@@ -23,13 +23,27 @@ from telegram.ext import (
 # ----------------- SERVER KEEP-ALIVE & WEBHOOK -----------------
 BOT_APP = None
 BOT_LOOP = None
+SERVER_STARTED_AT = time.time()
 
 
 class SimpleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/health"):
+            ready = BOT_APP is not None and BOT_LOOP is not None and BOT_LOOP.is_running()
+            body = json.dumps({
+                "status": "ok",
+                "bot_ready": ready,
+                "uptime_sec": int(time.time() - SERVER_STARTED_AT),
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
         self.end_headers()
-        self.wfile.write(b"Bot is active and running!")
 
     def do_POST(self):
         if self.path.split("?", 1)[0] != "/webhook/upi":
@@ -38,8 +52,9 @@ class SimpleHandler(BaseHTTPRequestHandler):
             return
         if BOT_APP is None or BOT_LOOP is None or not BOT_LOOP.is_running():
             self.send_response(503)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
-            self.wfile.write(b"Bot is not ready")
+            self.wfile.write(b"Bot is starting up, please retry")
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -61,6 +76,7 @@ class SimpleHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"OK" if ok else str(reason).encode("utf-8")[:300])
         except Exception as exc:
             self.send_response(400)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
             self.wfile.write(str(exc).encode("utf-8")[:300])
 
@@ -70,11 +86,38 @@ class SimpleHandler(BaseHTTPRequestHandler):
 
 def run_web_server():
     port = int(os.environ.get("PORT", 10000))
-    server = ThreadingHTTPServer(("0.0.0.0", port), SimpleHandler)
-    server.serve_forever()
+    while True:
+        try:
+            server = ThreadingHTTPServer(("0.0.0.0", port), SimpleHandler)
+            server.serve_forever()
+        except Exception as exc:
+            print(f"HTTP server error, restarting socket: {exc}")
+            time.sleep(2)
 
 
-threading.Thread(target=run_web_server, daemon=True).start()
+def _get_self_ping_url() -> str:
+    url = (os.environ.get("SELF_PING_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
+    if url:
+        return url.rstrip("/") + "/health"
+    port = int(os.environ.get("PORT", 10000))
+    return f"http://127.0.0.1:{port}/health"
+
+
+def run_keepalive_pinger():
+    interval = int(os.environ.get("PING_INTERVAL_SEC", "240"))  # 4 minutes
+    interval = max(60, min(interval, 600))
+    time.sleep(10)
+    while True:
+        try:
+            ping_url = _get_self_ping_url()
+            requests.get(ping_url, timeout=8)
+        except Exception:
+            pass
+        time.sleep(interval)
+
+
+threading.Thread(target=run_web_server, daemon=True, name="web-server-thread").start()
+threading.Thread(target=run_keepalive_pinger, daemon=True, name="keepalive-pinger-thread").start()
 
 # DNS Fix
 try:
@@ -872,14 +915,18 @@ async def post_init(application):
     global BOT_APP, BOT_LOOP
     BOT_APP = application
     BOT_LOOP = asyncio.get_running_loop()
-    await application.bot.set_my_commands([
-        BotCommand("start", "Start bot or open link"),
-        BotCommand("help", "Show all commands"),
-        BotCommand("genlink", "Create link for single item"),
-        BotCommand("batch", "Create batch link for multiple files"),
-        BotCommand("setprice", "Set price for a file or batch"),
-        BotCommand("unlock", "Manually grant access to a user"),
-    ])
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("start", "Start bot or open link"),
+            BotCommand("help", "Show all commands"),
+            BotCommand("genlink", "Create link for single item"),
+            BotCommand("batch", "Create batch link for multiple files"),
+            BotCommand("setprice", "Set price for a file or batch"),
+            BotCommand("unlock", "Manually grant access to a user"),
+        ])
+    except Exception as exc:
+        print(f"set_my_commands warning: {exc}")
+
     application.bot_data["maintenance_task"] = application.create_task(
         maintenance_loop(application), name="auto-verify-poll-loop"
     )
@@ -898,11 +945,8 @@ async def post_shutdown(application):
             pass
 
 
-def main():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    app = (
+def build_application():
+    return (
         ApplicationBuilder()
         .token(TOKEN)
         .concurrent_updates(8)
@@ -911,6 +955,8 @@ def main():
         .build()
     )
 
+
+def register_handlers(app):
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("genlink", genlink_cmd))
@@ -920,8 +966,25 @@ def main():
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.ALL & (~filters.COMMAND), handle_messages))
 
-    print("Bot started.")
-    app.run_polling(drop_pending_updates=True)
+
+def main():
+    while True:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            app = build_application()
+            register_handlers(app)
+            print("Bot started.")
+            app.run_polling(drop_pending_updates=True)
+        except Exception as exc:
+            print(f"Bot polling stopped unexpectedly: {exc}. Restarting in 3s...")
+            time.sleep(3)
+        finally:
+            try:
+                if not loop.is_closed():
+                    loop.close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
