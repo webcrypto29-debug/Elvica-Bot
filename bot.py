@@ -150,12 +150,12 @@ COMMANDS_HELP_TEXT = (
     "• /help — Saari commands ki list dekhein\n"
     "• /genlink — Single file, photo, video ya text ka link banayein\n"
     "• /batch — Multiple files ka batch link banayein (start/finish ke liye /batch)\n"
-    "• /setprice &lt;id&gt; &lt;amount&gt; — File/batch ka price set karein (0 = free)\n"
+    "• /setprice &lt;id&gt; &lt;amount&gt; — File/batch/pre-plan ka price set karein (0 = free)\n"
     "• /unlock &lt;user_id&gt; &lt;id&gt; — Kisi user ko item ya pre-plan ka access manually dein\n"
     "• /newpreplan &lt;amount&gt; [title] — Naya Pre-Plan link banayein\n"
     "• /prelist — Pre-plans aur paid buyers ki list dekhein\n"
-    "• /deliverpre &lt;pre_id&gt; — Files collect karke paid buyers ko bhejein (/donepre se send)\n"
-    "• /donepre — Pre-plan delivery finish karke sab paid users ko files bhejein"
+    "• /deliverpre &lt;pre_id&gt; — Pre-plan ID ke saath files collect karna shuru karein\n"
+    "• /donepre [pre_id] — Collect ki gayi files sab paid users ko bhejein"
 )
 
 # ----------------- DATABASE SETUP -----------------
@@ -434,34 +434,49 @@ async def auto_fulfill_payment_request(context: ContextTypes.DEFAULT_TYPE, req_d
     item_type = req_doc["item_type"]
 
     first_time = await asyncio.to_thread(_mark_request_paid_once_sync, req_id, gw_id)
-    if not first_time:
-        return False
-
     await asyncio.to_thread(grant_paid_access, uid, item_id, item_type, user_tag, amount)
+
     if item_type == "preplan":
-        pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": item_id})
-        ptitle = html.escape((pdoc or {}).get("title") or item_id)
+        pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": item_id}) or {}
+        ptitle = html.escape(pdoc.get("title") or item_id)
+        if first_time:
+            try:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=(
+                        f"✅ <b>Payment Aa Chuki Hai!</b>\n"
+                        f"Pre-Plan: <b>{ptitle}</b> (<code>{html.escape(item_id)}</code>)\n"
+                        f"Aapka naam Pre-Plan list mein save ho gaya hai. Jaise hi files aayengi, aapko automatically mil jayengi!"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            if ADMIN_ID:
+                try:
+                    await context.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=(
+                            f"💰 <b>Pre-Plan Payment Verified &amp; Saved</b>\n"
+                            f"Plan: <b>{ptitle}</b> (<code>{html.escape(item_id)}</code>)\n"
+                            f"User: {html.escape(user_tag)} (<code>{uid}</code>)\n"
+                            f"Amount: <code>{fmt_money(amount)}</code>"
+                        ),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+        await send_requested_item_direct(context, uid, item_id, item_type)
+        return True
+
+    if first_time:
         try:
             await context.bot.send_message(
                 chat_id=uid,
-                text=(
-                    f"✅ <b>Pre-Plan Payment Saved!</b>\n"
-                    f"Pre-Plan: <b>{ptitle}</b>\n"
-                    f"Aapka naam aur payment database mein save ho gaya hai. Jaise hi files aayengi, aapko automatically mil jayengi!"
-                ),
-                parse_mode="HTML",
+                text="✅ Payment verified! Aapki file bheji ja rahi hai...",
             )
         except Exception:
             pass
-        return True
-
-    try:
-        await context.bot.send_message(
-            chat_id=uid,
-            text="✅ Payment verified! Aapki file bheji ja rahi hai...",
-        )
-    except Exception:
-        pass
     await send_requested_item_direct(context, uid, item_id, item_type)
     return True
 
@@ -540,8 +555,8 @@ async def send_upi_payment_box(
     if item_type == "preplan":
         caption = (
             f"🎟️ <b>Pre-Plan Booking</b>\n"
-            f"📌 Ye ek <b>Pre-Plan</b> hai — abhi files/movies ready nahi hain. Jaise hi aayengi, aapko automatically bhej di jayengi.\n\n"
-            f"Plan: <b>{html.escape(title)}</b>\n"
+            f"📌 Ye ek <b>Pre-Plan</b> hai — abhi files ready nahi hain. Payment hote hi aapka naam list mein save ho jayega aur files aane par automatically mil jayengi.\n\n"
+            f"Plan: <b>{html.escape(title)}</b> (<code>{html.escape(item_id)}</code>)\n"
             f"Amount: <code>{fmt_money(price_val)}</code>\n"
             f"UPI ID: <code>{html.escape(UPI_ID)}</code>"
         )
@@ -555,7 +570,7 @@ async def send_upi_payment_box(
 
     kb = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("🔄 Check Status", callback_data=f"chk_st:{req_id}"),
+            InlineKeyboardButton("✅ Payment Done / Check", callback_data=f"chk_st:{req_id}"),
             InlineKeyboardButton("📝 Manual Request", callback_data=f"man_req:{req_id}"),
         ]
     ])
@@ -636,7 +651,7 @@ async def send_requested_item_direct(context, user_id: int, item_id: str, item_t
                 await context.bot.send_message(
                     chat_id=user_id,
                     text=(
-                        f"🎟️ Aapka Pre-Plan (<b>{html.escape(pdoc.get('title') or item_id)}</b>) active hai!\n"
+                        f"🎟️ Aapka Pre-Plan (<b>{html.escape(pdoc.get('title') or item_id)}</b>) list mein save hai!\n"
                         f"Jaise hi files upload hongi, aapko automatically bhej di jayengi."
                     ),
                     parse_mode="HTML",
@@ -681,6 +696,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             if item_type == "preplan":
                 if already_paid:
+                    await asyncio.to_thread(
+                        grant_paid_access, uid, base_id, item_type, format_user_tag(user), float(price or 0.0)
+                    )
                     await send_requested_item_direct(context, uid, base_id, item_type)
                     return
                 if price is None or float(price) <= 0:
@@ -860,7 +878,7 @@ async def unlock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             chat_id=target_uid,
             text=(
-                f"✅ Aapka Pre-Plan (<code>{html.escape(item_id)}</code>) unlock/save ho gaya hai! "
+                f"✅ Aapki payment confirm ho gayi hai aur aapka naam Pre-Plan (<code>{html.escape(item_id)}</code>) list mein save ho gaya hai! "
                 f"Jaise hi files aayengi, aapko automatically mil jayengi."
             ),
             parse_mode="HTML",
@@ -916,7 +934,10 @@ async def newpreplan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Amount: <code>{fmt_money(amt)}</code>\n"
         f"Pre-Plan ID: <code>{pre_id}</code>\n"
         f"Link: <code>{link}</code>\n\n"
-        f"Jab files aa jayein to likhein: <code>/deliverpre {pre_id}</code>",
+        f"Files aane par delivery ke liye:\n"
+        f"1. <code>/deliverpre {pre_id}</code>\n"
+        f"2. Files/videos/photos bhejein\n"
+        f"3. <code>/donepre</code>",
         parse_mode="HTML",
     )
 
@@ -937,9 +958,9 @@ async def prelist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buyers = await asyncio.to_thread(
             lambda: list(preplan_buyers_col.find({"pre_id": pid, "status": "paid"}))
         )
-        buyer_names = ", ".join(html.escape(b.get("user_tag") or str(b.get("user_id"))) for b in buyers[:6])
-        if len(buyers) > 6:
-            buyer_names += f" +{len(buyers) - 6} more"
+        buyer_names = ", ".join(html.escape(b.get("user_tag") or str(b.get("user_id"))) for b in buyers[:8])
+        if len(buyers) > 8:
+            buyer_names += f" +{len(buyers) - 8} more"
         lines.append(
             f"• <code>{pid}</code> — <b>{ptitle}</b> ({pprice})\n"
             f"  Paid Users: <b>{len(buyers)}</b>"
@@ -960,7 +981,7 @@ async def deliverpre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pre_id = args[0].strip()
     pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": pre_id})
     if not pdoc:
-        await update.message.reply_text("❌ Yeh Pre-Plan ID nahi mili.")
+        await update.message.reply_text("❌ Yeh Pre-Plan ID nahi mili. `/prelist` se sahi ID check karein.")
         return
 
     buyers = await asyncio.to_thread(
@@ -981,20 +1002,33 @@ async def donepre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not is_admin(update.effective_user.id):
         return
     uid = update.effective_user.id
+    args = context.args or []
     sess = pre_delivery_sessions.pop(uid, None)
-    if not sess:
-        await update.message.reply_text("⚠️ Koi active `/deliverpre` session nahi hai.")
+
+    if sess:
+        pre_id = sess["pre_id"]
+        target_file_ids = sess["file_ids"]
+    elif args:
+        pre_id = args[0].strip()
+        pdoc_check = await asyncio.to_thread(preplans_col.find_one, {"_id": pre_id})
+        if not pdoc_check:
+            await update.message.reply_text("❌ Yeh Pre-Plan ID nahi mili.")
+            return
+        target_file_ids = list(pdoc_check.get("delivery_files") or [])
+    else:
+        await update.message.reply_text(
+            "⚠️ Pehle <code>/deliverpre &lt;pre_id&gt;</code> se files bhejein, ya <code>/donepre &lt;pre_id&gt;</code> likhein.",
+            parse_mode="HTML",
+        )
         return
 
-    pre_id = sess["pre_id"]
-    new_file_ids = sess["file_ids"]
-    if not new_file_ids:
-        await update.message.reply_text("❌ Koi file add nahi hui thi. Delivery cancel kar di gayi.")
+    if not target_file_ids:
+        await update.message.reply_text("❌ Bhejne ke liye koi file nahi mili.")
         return
 
     pdoc = await asyncio.to_thread(preplans_col.find_one, {"_id": pre_id}) or {}
     existing_files = list(pdoc.get("delivery_files") or [])
-    merged_files = existing_files + [fid for fid in new_file_ids if fid not in existing_files]
+    merged_files = existing_files + [fid for fid in target_file_ids if fid not in existing_files]
     await asyncio.to_thread(
         lambda: preplans_col.update_one({"_id": pre_id}, {"$set": {"delivery_files": merged_files}})
     )
@@ -1004,7 +1038,7 @@ async def donepre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     if not buyers:
         await update.message.reply_text(
-            f"✅ Files <code>{html.escape(pre_id)}</code> mein save ho gayi hain, lekin abhi koi paid user nahi mila.",
+            f"✅ Files <code>{html.escape(pre_id)}</code> mein save ho gayi hain, lekin abhi koi paid user list mein nahi hai.",
             parse_mode="HTML",
         )
         return
@@ -1014,7 +1048,7 @@ async def donepre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
-    docs = await asyncio.to_thread(lambda: list(files_col.find({"_id": {"$in": new_file_ids}})))
+    docs = await asyncio.to_thread(lambda: list(files_col.find({"_id": {"$in": target_file_ids}})))
     docs_by_id = {d["_id"]: d for d in docs}
     sent_count = 0
     failed_count = 0
@@ -1029,7 +1063,7 @@ async def donepre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ),
                 parse_mode="HTML",
             )
-            for fid in new_file_ids:
+            for fid in target_file_ids:
                 fdoc = docs_by_id.get(fid)
                 if fdoc:
                     await _send_single_file_doc(context, b_uid, fdoc)
@@ -1074,7 +1108,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if await asyncio.to_thread(has_paid_access, uid, req_doc["item_id"]):
-            await send_requested_item_direct(context, uid, req_doc["item_id"], req_doc["item_type"])
+            await auto_fulfill_payment_request(context, req_doc, req_doc.get("gateway_order_id") or req_id)
             return
 
         ref_id = req_doc.get("gateway_order_id") or req_id
@@ -1084,10 +1118,20 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await auto_fulfill_payment_request(context, req_doc, gw_id)
             return
 
-        await context.bot.send_message(
-            chat_id=uid,
-            text="⏳ Payment abhi pending hai. Auto-verify hote hi aapka access save ho jayega ya Manual Request use karein.",
-        )
+        if req_doc.get("item_type") == "preplan":
+            await context.bot.send_message(
+                chat_id=uid,
+                text=(
+                    "⏳ Gateway se abhi payment confirmation nahi aayi hai. Agar aapne UPI payment kar diya hai toh "
+                    "<b>Manual Request</b> dabayein taaki admin turant aapka naam Pre-Plan list mein add kar sake."
+                ),
+                parse_mode="HTML",
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=uid,
+                text="⏳ Gateway se abhi payment confirmation nahi aayi hai. Payment complete hone ke baad dobara check karein ya Manual Request dabayein.",
+            )
         return
 
     if data.startswith("man_req:"):
@@ -1097,7 +1141,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if await asyncio.to_thread(has_paid_access, uid, req_doc["item_id"]):
-            await send_requested_item_direct(context, uid, req_doc["item_id"], req_doc["item_type"])
+            await auto_fulfill_payment_request(context, req_doc, req_doc.get("gateway_order_id") or req_id)
             return
 
         await asyncio.to_thread(
@@ -1105,17 +1149,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await context.bot.send_message(
             chat_id=uid,
-            text="📝 Manual request bhej di gayi hai. Confirm hote hi aapka access save ho jayega.",
+            text="📝 Aapki payment request admin ko bhej di gayi hai. Confirm hote hi aapka naam list mein save ho jayega.",
         )
 
         if ADMIN_ID:
             admin_text = (
-                f"📝 <b>Manual Request</b>\n"
+                f"📝 <b>Manual Payment Request</b>\n"
                 f"User: {html.escape(req_doc.get('user_tag') or str(uid))} (<code>{uid}</code>)\n"
                 f"Item: <b>{html.escape(req_doc.get('item_title') or req_doc['item_id'])}</b> (<code>{html.escape(req_doc['item_id'])}</code>)\n"
                 f"Amount: <code>{fmt_money(req_doc.get('amount', 0))}</code>\n"
                 f"UPI ID: <code>{html.escape(req_doc.get('upi_id') or UPI_ID)}</code>\n"
-                f"Unlock: <code>/unlock {uid} {html.escape(req_doc['item_id'])}</code>"
+                f"Approve / Add to List: <code>/unlock {uid} {html.escape(req_doc['item_id'])}</code>"
             )
             try:
                 await context.bot.send_message(
@@ -1218,11 +1262,19 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         pre_delivery_sessions[uid]["file_ids"].append(unique_id)
         await msg.reply_text(
-            f"➕ Delivery file #{len(pre_delivery_sessions[uid]['file_ids'])} queued. Sab bhejne ke baad `/donepre` likhein."
+            f"➕ Delivery file #{len(pre_delivery_sessions[uid]['file_ids'])} queued for <code>{html.escape(pre_delivery_sessions[uid]['pre_id'])}</code>. Sab bhejne ke baad <code>/donepre</code> likhein.",
+            parse_mode="HTML",
         )
 
 
 # ----------------- MAIN -----------------
+async def poll_payments_job(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        await poll_pending_auto_payments(context)
+    except Exception as exc:
+        print(f"Auto-verify poll error: {exc}")
+
+
 async def maintenance_loop(application):
     while True:
         try:
@@ -1254,9 +1306,17 @@ async def post_init(application):
     except Exception as exc:
         print(f"set_my_commands warning: {exc}")
 
-    application.bot_data["maintenance_task"] = application.create_task(
-        maintenance_loop(application), name="auto-verify-poll-loop"
-    )
+    if application.job_queue is not None:
+        application.job_queue.run_repeating(
+            poll_payments_job,
+            interval=8,
+            first=5,
+            name="auto-verify-poll-job",
+        )
+    else:
+        application.bot_data["maintenance_task"] = asyncio.create_task(
+            maintenance_loop(application), name="auto-verify-poll-loop"
+        )
 
 
 async def post_shutdown(application):
