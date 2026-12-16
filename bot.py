@@ -2,6 +2,7 @@ import os
 import io
 import hmac
 import hashlib
+import re
 import time
 import html
 import asyncio
@@ -16,6 +17,7 @@ import requests
 from datetime import timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram.error import RetryAfter, TimedOut
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
 )
@@ -138,7 +140,7 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID") or "2065836523")
 UPI_ID = (os.environ.get("UPI_ID") or "8810588464@fam").strip()
 PAYEE_NAME = (os.environ.get("PAYEE_NAME") or "Elvica Store").strip()
 
-UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "").strip()
+UPI_GATEWAY_URL = (os.environ.get("UPI_GATEWAY_URL") or "https://gateway.anujbots.in").strip()
 PAY_API_KEY = (os.environ.get("PAY_API_KEY") or "FAM_f9a515fd8607f12041ae6482d57b3f1604893ffd427eaa63").strip()
 UPI_WEBHOOK_SECRET = (os.environ.get("UPI_WEBHOOK_SECRET") or "").strip()
 
@@ -173,6 +175,7 @@ payment_requests_col = db["payment_requests"]
 
 admin_states = {}
 batch_sessions = {}
+awaiting_manual_proof = {}
 
 
 def _resolve_bot(bot_or_ctx):
@@ -211,6 +214,13 @@ def format_user_tag(user) -> str:
     if user.username:
         return f"@{user.username}"
     return name if name else f"User {user.id}"
+
+
+def _extract_12_digit_utr(text: str) -> str | None:
+    if not text:
+        return None
+    matches = re.findall(r"(?<!\d)\d{12}(?!\d)", text.strip())
+    return matches[0] if matches else None
 
 
 async def save_message_as_file_doc(msg) -> tuple[str, str]:
@@ -464,6 +474,7 @@ async def auto_fulfill_payment_request(bot_or_ctx, req_doc: dict, gw_id: str = "
     item_id = req_doc["item_id"]
     item_type = req_doc["item_type"]
 
+    awaiting_manual_proof.pop(uid, None)
     first_time = await asyncio.to_thread(_mark_request_paid_once_sync, req_id, gw_id)
     await asyncio.to_thread(grant_paid_access, uid, item_id, item_type)
 
@@ -562,6 +573,7 @@ async def send_upi_payment_box(
         "gateway_order_id": gw_id,
         "user_id": uid,
         "user_tag": format_user_tag(user),
+        "username": user.username or "",
         "item_id": item_id,
         "item_type": item_type,
         "item_title": title,
@@ -571,13 +583,15 @@ async def send_upi_payment_box(
         "created_at": time.time(),
     }
     await asyncio.to_thread(payment_requests_col.insert_one, doc)
+    awaiting_manual_proof[uid] = req_id
 
     caption = (
         f"💳 <b>UPI Payment</b>\n"
         f"Item: <b>{html.escape(title)}</b>\n"
         f"Amount: <code>{fmt_money(price_val)}</code>\n"
         f"UPI ID: <code>{html.escape(UPI_ID)}</code>\n\n"
-        f"Payment ke baad status check karne ke liye niche <b>Check Status</b> dabayein:"
+        f"Payment ke baad pehle <b>Check Status</b> dabayein.\n"
+        f"Agar auto-verify na ho paye to apna <b>12-digit UTR number</b> ya <b>payment screenshot</b> yahan bhej dein."
     )
 
     kb = InlineKeyboardMarkup([
@@ -600,6 +614,62 @@ async def send_upi_payment_box(
             reply_markup=kb,
             parse_mode="HTML",
         )
+
+
+async def _notify_admin_manual_proof(
+    bot,
+    req_doc: dict,
+    user,
+    utr_code: str | None = None,
+    raw_text: str | None = None,
+    photo_file_id: str | None = None,
+):
+    if not ADMIN_ID:
+        return
+    uid = user.id
+    user_tag = format_user_tag(user)
+    username_display = f"@{user.username}" if user.username else "No Username"
+    item_title = req_doc.get("item_title") or req_doc.get("item_id") or "Unknown Item"
+    item_id = req_doc.get("item_id") or "-"
+    item_type = req_doc.get("item_type") or "single"
+    amount_str = fmt_money(req_doc.get("amount", 0))
+    req_id = req_doc.get("_id") or "-"
+
+    proof_lines = []
+    if utr_code:
+        proof_lines.append(f"🔢 <b>12-Digit UTR:</b> <code>{html.escape(utr_code)}</code>")
+    elif raw_text:
+        proof_lines.append(f"📝 <b>User Message:</b> <code>{html.escape(raw_text[:200])}</code>")
+    if photo_file_id:
+        proof_lines.append("🖼️ <b>Screenshot:</b> Attached below")
+
+    admin_msg = (
+        f"🔔 <b>Manual Verification Request</b>\n"
+        f"• <b>Request ID:</b> <code>{html.escape(req_id)}</code>\n"
+        f"• <b>User ID:</b> <code>{uid}</code>\n"
+        f"• <b>Username:</b> {html.escape(username_display)} ({html.escape(user_tag)})\n"
+        f"• <b>File/Batch:</b> <b>{html.escape(item_title)}</b> (ID: <code>{html.escape(item_id)}</code> | {html.escape(item_type)})\n"
+        f"• <b>Amount:</b> <code>{amount_str}</code>\n"
+        + ("\n".join(proof_lines) + "\n\n" if proof_lines else "\n")
+        + f"Approve karne ke liye bhejein:\n<code>/unlock {uid} {html.escape(item_id)}</code>"
+    )
+
+    try:
+        if photo_file_id:
+            await bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=photo_file_id,
+                caption=admin_msg,
+                parse_mode="HTML",
+            )
+        else:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=admin_msg,
+                parse_mode="HTML",
+            )
+    except Exception as exc:
+        print(f"Failed to notify admin: {exc}")
 
 
 # ----------------- FILE DELIVERY -----------------
@@ -629,6 +699,17 @@ async def _send_single_file_doc(bot_or_ctx, user_id: int, doc: dict) -> bool:
     return True
 
 
+async def safe_send_single_file_doc(bot_or_ctx, user_id: int, doc: dict) -> bool:
+    for _ in range(3):
+        try:
+            return await _send_single_file_doc(bot_or_ctx, user_id, doc)
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 1.0)
+        except TimedOut:
+            await asyncio.sleep(1.5)
+    return False
+
+
 async def send_requested_item_direct(bot_or_ctx, user_id: int, item_id: str, item_type: str):
     bot = _resolve_bot(bot_or_ctx)
     exists_type, _ = await asyncio.to_thread(item_exists, item_id)
@@ -642,7 +723,7 @@ async def send_requested_item_direct(bot_or_ctx, user_id: int, item_id: str, ite
     if item_type == "single":
         doc = await asyncio.to_thread(files_col.find_one, {"_id": item_id})
         if doc:
-            await _send_single_file_doc(bot, user_id, doc)
+            await safe_send_single_file_doc(bot, user_id, doc)
     elif item_type == "batch":
         batch_doc = await asyncio.to_thread(batch_col.find_one, {"_id": item_id})
         if batch_doc:
@@ -652,8 +733,8 @@ async def send_requested_item_direct(bot_or_ctx, user_id: int, item_id: str, ite
             for f_id in file_ids:
                 doc = docs_by_id.get(f_id)
                 if doc:
-                    await _send_single_file_doc(bot, user_id, doc)
-                    await asyncio.sleep(0.08)
+                    await safe_send_single_file_doc(bot, user_id, doc)
+                    await asyncio.sleep(0.12)
 
 
 # ----------------- COMMANDS -----------------
@@ -810,6 +891,12 @@ async def unlock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await asyncio.to_thread(grant_paid_access, target_uid, item_id, itype)
+    await asyncio.to_thread(
+        payment_requests_col.update_many,
+        {"user_id": target_uid, "item_id": item_id, "status": {"$ne": "paid"}},
+        {"$set": {"status": "paid", "verified_by": "admin", "paid_at": time.time()}},
+    )
+    awaiting_manual_proof.pop(target_uid, None)
     await send_requested_item_direct(context, target_uid, item_id, itype)
 
     await update.message.reply_text(
@@ -818,7 +905,7 @@ async def unlock_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ----------------- CALLBACKS & FILE COLLECTOR -----------------
+# ----------------- CALLBACKS, MANUAL PROOF & FILE COLLECTOR -----------------
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.data:
@@ -839,10 +926,102 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         verified = await check_and_fulfill_single_request(context, req_doc)
         if not verified:
+            awaiting_manual_proof[uid] = req_id
+            await asyncio.to_thread(
+                payment_requests_col.update_one,
+                {"_id": req_id, "status": {"$ne": "paid"}},
+                {"$set": {"status": "pending_manual_proof"}},
+            )
             await context.bot.send_message(
                 chat_id=uid,
-                text="⏳ Status check ho raha hai. Payment complete hone ke baad thodi der mein dobara Check Status dabayein.",
+                text=(
+                    "⚠️ Payment abhi auto-verify nahi ho paayi hai.\n"
+                    "Kripya apna <b>12-digit UTR number</b> ya <b>payment screenshot</b> yahan bhej dein. "
+                    "Admin verify karte hi aapko file/batch mil jayegi."
+                ),
+                parse_mode="HTML",
             )
+
+
+async def _handle_user_manual_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    msg = update.message
+    user = update.effective_user
+    if not msg or not user or is_admin(user.id):
+        return False
+
+    uid = user.id
+    req_id = awaiting_manual_proof.get(uid)
+    if not req_id:
+        latest_doc = await asyncio.to_thread(
+            lambda: payment_requests_col.find_one(
+                {"user_id": uid, "status": {"$in": ["awaiting_user_payment", "pending_manual_proof", "pending_manual"]}},
+                sort=[("created_at", -1)],
+            )
+        )
+        if latest_doc:
+            req_id = latest_doc["_id"]
+
+    if not req_id:
+        return False
+
+    req_doc = await asyncio.to_thread(lambda: payment_requests_col.find_one({"_id": req_id}))
+    if not req_doc:
+        return False
+
+    photo_id = msg.photo[-1].file_id if msg.photo else None
+    raw_txt = (msg.text or msg.caption or "").strip()
+    utr_code = _extract_12_digit_utr(raw_txt)
+
+    if not utr_code and not photo_id and not raw_txt:
+        return False
+
+    update_fields = {
+        "status": "pending_manual",
+        "user_tag": format_user_tag(user),
+        "username": user.username or "",
+        "proof_submitted_at": time.time(),
+    }
+    if utr_code:
+        update_fields["utr_number"] = utr_code
+    if raw_txt:
+        update_fields["last_proof_text"] = raw_txt[:300]
+    if photo_id:
+        update_fields["screenshot_file_id"] = photo_id
+
+    await asyncio.to_thread(
+        payment_requests_col.update_one,
+        {"_id": req_id},
+        {"$set": update_fields},
+    )
+    awaiting_manual_proof[uid] = req_id
+
+    await _notify_admin_manual_proof(
+        context.bot,
+        req_doc,
+        user,
+        utr_code=utr_code,
+        raw_text=raw_txt or None,
+        photo_file_id=photo_id,
+    )
+
+    if utr_code:
+        reply_txt = (
+            f"✅ Aapka 12-digit UTR (<code>{html.escape(utr_code)}</code>) admin ko bhej diya gaya hai.\n"
+            f"Verify hote hi aapko file/batch mil jayegi."
+        )
+    elif photo_id:
+        reply_txt = (
+            "✅ Aapka payment screenshot admin ko bhej diya gaya hai.\n"
+            "Verify hote hi aapko file/batch mil jayegi."
+        )
+    else:
+        reply_txt = (
+            "✅ Aapki payment detail admin ko bhej di gayi hai.\n"
+            "Verify hote hi aapko file/batch mil jayegi."
+        )
+
+    await msg.reply_text(reply_txt, parse_mode="HTML")
+    return True
 
 
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -850,7 +1029,9 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not msg.from_user:
         return
     uid = msg.from_user.id
+
     if not is_admin(uid):
+        await _handle_user_manual_proof(update, context)
         return
 
     if admin_states.get(uid) == "WAITING_FOR_SINGLE_FILE":
@@ -956,22 +1137,14 @@ def register_handlers(app):
 
 def main():
     while True:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         try:
             app = build_application()
             register_handlers(app)
             print("Bot started.")
-            app.run_polling(drop_pending_updates=True)
+            app.run_polling(drop_pending_updates=True, close_loop=False)
         except Exception as exc:
             print(f"Bot polling stopped unexpectedly: {exc}. Restarting in 3s...")
             time.sleep(3)
-        finally:
-            try:
-                if not loop.is_closed():
-                    loop.close()
-            except Exception:
-                pass
 
 
 if __name__ == "__main__":
