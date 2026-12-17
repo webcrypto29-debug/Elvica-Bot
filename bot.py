@@ -1,6 +1,4 @@
 import os
-import re
-import uuid
 import string
 import random
 import logging
@@ -36,17 +34,6 @@ links_col = db["links"]
 users_col = db["users"]
 settings_col = db["settings"]
 orders_col = db["orders"]
-utr_col = db["used_utrs"]
-
-# Blocked fake/example UTR numbers
-BLOCKED_UTRS = {
-    "123456789012",
-    "000000000000",
-    "111111111111",
-    "222222222222",
-    "999999999999",
-    "987654321098",
-}
 
 def get_setting(key, default=None):
     doc = settings_col.find_one({"_id": key})
@@ -144,7 +131,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🔹 `/setupi <upi_id>` - Set your UPI ID\n"
             "🔹 `/setqr` - Set your QR code image\n"
             "🔹 `/setamount <amount>` - Set payment amount (e.g. `/setamount 10`)\n"
-            "🔹 `/approve <UTR / OrderID / UserID>` - Manually approve an order\n"
+            "🔹 `/approve <OrderID / UserID>` - Manually approve an order\n"
             "🔹 `/stats` - View total users, links, and orders\n"
             "🔹 `/cancel` - Cancel the active operation"
         )
@@ -154,8 +141,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "1. Open the file or batch link.\n"
             "2. Pay the required amount via the provided QR code or UPI ID.\n"
             "3. Tap **Check Status / Confirm Payment**.\n"
-            "4. Send your **12-digit UTR number** or **Payment Screenshot**.\n"
-            "5. Once approved by the admin, your files will be delivered here automatically."
+            "4. Once approved by the admin, your files will be delivered here automatically."
         )
     await update.message.reply_text(text, parse_mode="Markdown")
 
@@ -263,11 +249,11 @@ async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     if not context.args:
-        await update.message.reply_text("Usage: `/approve <UTR / OrderID / UserID>`", parse_mode="Markdown")
+        await update.message.reply_text("Usage: `/approve <OrderID / UserID>`", parse_mode="Markdown")
         return
 
     query = context.args[0].strip()
-    or_conditions = [{"_id": query}, {"utr": query}]
+    or_conditions = [{"_id": query}]
     if query.isdigit():
         or_conditions.append({"user_id": int(query)})
 
@@ -333,15 +319,57 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("checkpay_"):
         link_id = data.split("_", 1)[1]
-        context.user_data["state"] = "awaiting_proof"
-        context.user_data["pay_link_id"] = link_id
-        await query.answer()
+        link_data = links_col.find_one({"_id": link_id})
+        if not link_data:
+            await query.answer("This link is invalid or expired.", show_alert=True)
+            return
+
+        user = query.from_user
+        order_id = f"ORD{gen_id(6).upper()}"
+        amount = link_data.get("amount", get_setting("amount", 10))
+        batch_name = link_data["name"]
+
+        orders_col.insert_one({
+            "_id": order_id,
+            "user_id": uid,
+            "username": user.username or "N/A",
+            "name": user.first_name or "User",
+            "link_id": link_id,
+            "batch_name": batch_name,
+            "amount": amount,
+            "status": "pending",
+            "created_at": datetime.utcnow(),
+        })
+
+        await query.answer("Payment confirmation sent to admin!", show_alert=True)
         await query.message.reply_text(
-            "🧾 **Payment Confirmation**\n\n"
-            "Please send your **12-digit UTR number** or **Payment Screenshot**.\n\n"
-            "⚠️ *Note: Do not send example/dummy numbers or previously used UTRs.*\n"
-            "*(Send `/cancel` to cancel)*",
+            f"✅ **Payment confirmation sent!**\n"
+            f"🆔 **Order ID:** `{order_id}`\n"
+            f"Please wait while the admin reviews and approves your payment.",
             parse_mode="Markdown",
+        )
+
+        admin_text = (
+            f"🔔 **New Payment Request**\n\n"
+            f"📁 **File / Batch:** `{batch_name}`\n"
+            f"💰 **Amount:** ₹{amount}\n"
+            f"👤 **Name:** {user.first_name or 'N/A'}\n"
+            f"🔗 **Username:** @{user.username if user.username else 'N/A'}\n"
+            f"🆔 **User ID:** `{uid}`\n"
+            f"📦 **Order ID:** `{order_id}`"
+        )
+        admin_kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{order_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{order_id}"),
+            ]
+        ])
+
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=admin_text,
+            parse_mode="Markdown",
+            reply_markup=admin_kb,
         )
         return
 
@@ -353,12 +381,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         order_id = data.split("_", 1)[1]
         ok = await deliver_order(context, order_id)
         if ok:
-            current_txt = query.message.caption or query.message.text or ""
+            current_txt = query.message.text or ""
             new_txt = current_txt + "\n\n✅ **APPROVED & SENT**"
-            if query.message.photo:
-                await query.message.edit_caption(caption=new_txt, parse_mode="Markdown")
-            else:
-                await query.message.edit_text(text=new_txt, parse_mode="Markdown")
+            await query.message.edit_text(text=new_txt, parse_mode="Markdown")
             await query.answer("Approved! Files delivered.", show_alert=True)
         else:
             await query.answer("Already approved or an error occurred.", show_alert=True)
@@ -374,18 +399,15 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(
                 chat_id=order["user_id"],
-                text="❌ **Your payment verification was rejected.**\nPlease send a valid 12-digit UTR number or a clear payment screenshot.",
+                text="❌ **Your payment was rejected by the admin.**\nPlease ensure you have paid the exact amount and try again.",
                 parse_mode="Markdown",
             )
         except Exception:
             pass
 
-        current_txt = query.message.caption or query.message.text or ""
+        current_txt = query.message.text or ""
         new_txt = current_txt + "\n\n❌ **REJECTED**"
-        if query.message.photo:
-            await query.message.edit_caption(caption=new_txt, parse_mode="Markdown")
-        else:
-            await query.message.edit_text(text=new_txt, parse_mode="Markdown")
+        await query.message.edit_text(text=new_txt, parse_mode="Markdown")
         await query.answer("Order rejected.", show_alert=True)
 
 # ================= MESSAGE HANDLER =================
@@ -394,8 +416,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg:
         return
-    user = update.effective_user
-    uid = user.id
+    uid = update.effective_user.id
     state = context.user_data.get("state")
 
     # --- ADMIN WORKFLOWS ---
@@ -466,110 +487,6 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             count = len(context.user_data["batch_items"])
             await msg.reply_text(f"📥 Item #{count} saved! Send more or type **`/done`**.", parse_mode="Markdown")
             return
-
-    # --- USER PAYMENT PROOF WORKFLOW ---
-    if state == "awaiting_proof":
-        link_id = context.user_data.get("pay_link_id")
-        link_data = links_col.find_one({"_id": link_id})
-        if not link_data:
-            context.user_data.clear()
-            await msg.reply_text("❌ This link is no longer available.")
-            return
-
-        utr_value = None
-        is_photo = False
-
-        if msg.photo:
-            is_photo = True
-            utr_value = f"Screenshot_{uuid.uuid4().hex[:6]}"
-        elif msg.text:
-            text_val = msg.text.strip()
-            if not re.fullmatch(r"\d{12}", text_val):
-                await msg.reply_text(
-                    "❌ **Invalid UTR Number!**\n"
-                    "Please enter an exact **12-digit number** (no spaces or letters) or send a **payment screenshot**.",
-                    parse_mode="Markdown",
-                )
-                return
-
-            if text_val in BLOCKED_UTRS or len(set(text_val)) == 1:
-                await msg.reply_text(
-                    "🚫 **Example or dummy UTR numbers are not allowed!**\n"
-                    "Please enter a real **12-digit UTR number** from your payment app.",
-                    parse_mode="Markdown",
-                )
-                return
-
-            if utr_col.find_one({"_id": text_val}):
-                await msg.reply_text(
-                    "⚠️ **This UTR number has already been used!**\n"
-                    "Please enter a new, valid UTR number.",
-                    parse_mode="Markdown",
-                )
-                return
-
-            utr_value = text_val
-            utr_col.insert_one({"_id": text_val, "user_id": uid})
-        else:
-            await msg.reply_text("❌ Please send a **12-digit UTR number** or a **payment screenshot**.")
-            return
-
-        order_id = f"ORD{gen_id(6).upper()}"
-        amount = link_data.get("amount", get_setting("amount", 10))
-        batch_name = link_data["name"]
-
-        orders_col.insert_one({
-            "_id": order_id,
-            "user_id": uid,
-            "username": user.username or "N/A",
-            "name": user.first_name or "User",
-            "link_id": link_id,
-            "batch_name": batch_name,
-            "utr": utr_value,
-            "status": "pending",
-            "created_at": datetime.utcnow(),
-        })
-        context.user_data.clear()
-
-        await msg.reply_text(
-            f"✅ **Payment proof submitted!**\n"
-            f"🆔 **Order ID:** `{order_id}`\n"
-            f"Please wait while the admin verifies your payment.",
-            parse_mode="Markdown",
-        )
-
-        admin_text = (
-            f"🔔 **New Payment Request**\n\n"
-            f"📁 **File / Batch:** `{batch_name}`\n"
-            f"💰 **Amount:** ₹{amount}\n"
-            f"👤 **Name:** {user.first_name or 'N/A'}\n"
-            f"🔗 **Username:** @{user.username if user.username else 'N/A'}\n"
-            f"🆔 **User ID:** `{uid}`\n"
-            f"🧾 **UTR / Proof:** `{utr_value}`\n"
-            f"📦 **Order ID:** `{order_id}`"
-        )
-        admin_kb = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{order_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{order_id}"),
-            ]
-        ])
-
-        if is_photo:
-            await context.bot.send_photo(
-                chat_id=ADMIN_ID,
-                photo=msg.photo[-1].file_id,
-                caption=admin_text,
-                parse_mode="Markdown",
-                reply_markup=admin_kb,
-            )
-        else:
-            await context.bot.send_message(
-                chat_id=ADMIN_ID,
-                text=admin_text,
-                parse_mode="Markdown",
-                reply_markup=admin_kb,
-            )
 
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
