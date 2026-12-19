@@ -1,4 +1,5 @@
 import os
+import html
 import string
 import random
 import logging
@@ -20,9 +21,12 @@ from telegram.ext import (
 )
 
 # ================= CONFIG =================
-BOT_TOKEN = "9204754797:AAElb-r23G33eX4RTr5WJL5uWGhD2LaeDFM"
-MONGO_URI = "mongodb+srv://n2665099_db_user:sagar_sagr@cluster0.2h1q2w8.mongodb.net/?appName=Cluster0&tlsAllowInvalidCertificates=true"
-ADMIN_ID = 2065836523
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9204754797:AAElb-r23G33eX4RTr5WJL5uWGhD2LaeDFM")
+MONGO_URI = os.getenv(
+    "MONGO_URI",
+    "mongodb+srv://n2665099_db_user:sagar_sagr@cluster0.2h1q2w8.mongodb.net/?appName=Cluster0&tlsAllowInvalidCertificates=true",
+)
+ADMIN_ID = int(os.getenv("ADMIN_ID", "2065836523"))
 # ==========================================
 
 logging.basicConfig(level=logging.INFO)
@@ -35,16 +39,24 @@ users_col = db["users"]
 settings_col = db["settings"]
 orders_col = db["orders"]
 
+
 def get_setting(key, default=None):
     doc = settings_col.find_one({"_id": key})
     return doc["value"] if doc else default
 
+
 def set_setting(key, value):
     settings_col.update_one({"_id": key}, {"$set": {"value": value}}, upsert=True)
+
 
 def gen_id(length=8):
     chars = string.ascii_letters + string.digits
     return "".join(random.choice(chars) for _ in range(length))
+
+
+def esc(text) -> str:
+    return html.escape(str(text or ""))
+
 
 # ================= RENDER HEALTH SERVER =================
 
@@ -61,8 +73,10 @@ async def start_health_server():
     await site.start()
     logging.info(f"Health server listening on port {port}")
 
+
 async def post_init(application):
     await start_health_server()
+
 
 # ================= COMMANDS =================
 
@@ -87,11 +101,11 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         batch_name = link_data["name"]
 
         caption = (
-            f"📁 **File / Batch:** `{batch_name}`\n"
-            f"💰 **Amount to Pay:** **₹{amount}**\n\n"
-            f"📲 **UPI ID:** `{upi_id}`\n"
-            f"*(Tap the UPI ID to copy or scan the QR code and pay ₹{amount})*\n\n"
-            f"✅ After completing payment, tap **Check Status / Confirm Payment** below."
+            f"📁 <b>File / Batch:</b> <code>{esc(batch_name)}</code>\n"
+            f"💰 <b>Amount to Pay:</b> <b>₹{esc(amount)}</b>\n\n"
+            f"📲 <b>UPI ID:</b> <code>{esc(upi_id)}</code>\n"
+            f"<i>Tap the UPI ID to copy or scan the QR code and pay ₹{esc(amount)}.</i>\n\n"
+            f"✅ After payment, tap <b>Check Status / Confirm Payment</b> below."
         )
 
         keyboard = InlineKeyboardMarkup([
@@ -102,74 +116,80 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_photo(
                 photo=qr_photo,
                 caption=caption,
-                parse_mode="Markdown",
+                parse_mode="HTML",
                 reply_markup=keyboard,
             )
         else:
             await update.message.reply_text(
                 caption,
-                parse_mode="Markdown",
+                parse_mode="HTML",
                 reply_markup=keyboard,
             )
     else:
         await update.message.reply_text(
-            f"👋 Hello **{user.first_name}**!\n\n"
+            f"👋 Hello <b>{esc(user.first_name)}</b>!\n\n"
             "Please open a valid file or batch link to proceed with payment.\n"
-            "Send `/help` for instructions.",
-            parse_mode="Markdown",
+            "Send /help for instructions.",
+            parse_mode="HTML",
         )
+
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if uid == ADMIN_ID:
         text = (
-            "**🤖 Admin Commands:**\n\n"
-            "🔹 `/start` - Start bot or open link\n"
-            "🔹 `/genlink` - Create a single file/item payment link with a name\n"
-            "🔹 `/batch` - Create a multi-item batch payment link with a name\n"
-            "🔹 `/done` - Finish batch creation and generate link\n"
-            "🔹 `/setupi <upi_id>` - Set your UPI ID\n"
-            "🔹 `/setqr` - Set your QR code image\n"
-            "🔹 `/setamount <amount>` - Set payment amount (e.g. `/setamount 10`)\n"
-            "🔹 `/approve <OrderID / UserID>` - Manually approve an order\n"
-            "🔹 `/stats` - View total users, links, and orders\n"
-            "🔹 `/cancel` - Cancel the active operation"
+            "<b>🤖 Admin Commands:</b>\n\n"
+            "🔹 /start - Start bot or open link\n"
+            "🔹 /genlink - Create a single file/item payment link\n"
+            "🔹 /batch - Create a multi-item batch payment link\n"
+            "🔹 /done - Finish batch creation and generate link\n"
+            "🔹 /setupi &lt;upi_id&gt; - Set UPI ID\n"
+            "🔹 /setqr - Set QR code image\n"
+            "🔹 /setamount &lt;amount&gt; - Set payment amount\n"
+            "🔹 /approve &lt;OrderID / UserID&gt; - Manually approve an order\n"
+            "🔹 /stats - View total users, links, and orders\n"
+            "🔹 /cancel - Cancel active operation"
         )
     else:
         text = (
-            "**👋 Help & Instructions:**\n\n"
+            "<b>👋 Help &amp; Instructions / सहायता:</b>\n\n"
             "1. Open the file or batch link.\n"
-            "2. Pay the required amount via the provided QR code or UPI ID.\n"
-            "3. Tap **Check Status / Confirm Payment**.\n"
-            "4. Once approved by the admin, your files will be delivered here automatically."
+            "2. Pay the exact amount via UPI ID or QR code.\n"
+            "3. Tap <b>Check Status / Confirm Payment</b>.\n"
+            "4. Send your <b>12-digit UTR number</b> OR <b>payment screenshot (SS)</b>.\n"
+            "5. Wait for admin approval to receive your files."
         )
-    await update.message.reply_text(text, parse_mode="Markdown")
+    await update.message.reply_text(text, parse_mode="HTML")
+
 
 async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    await update.message.reply_text("✅ Current operation cancelled.")
+    await update.message.reply_text("✅ Current operation cancelled / प्रक्रिया रद्द कर दी गई।")
+
 
 async def setupi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     if not context.args:
         current = get_setting("upi_id", "Not set")
-        await update.message.reply_text(f"Usage: `/setupi name@upi`\nCurrent UPI: `{current}`", parse_mode="Markdown")
+        await update.message.reply_text(f"Usage: /setupi name@upi\nCurrent UPI: <code>{esc(current)}</code>", parse_mode="HTML")
         return
     upi_id = context.args[0].strip()
     set_setting("upi_id", upi_id)
-    await update.message.reply_text(f"✅ UPI ID updated:\n`{upi_id}`", parse_mode="Markdown")
+    await update.message.reply_text(f"✅ UPI ID updated:\n<code>{esc(upi_id)}</code>", parse_mode="HTML")
+
 
 async def setamount_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     if not context.args or not context.args[0].isdigit():
         current = get_setting("amount", 10)
-        await update.message.reply_text(f"Usage: `/setamount 10`\nCurrent Amount: `₹{current}`", parse_mode="Markdown")
+        await update.message.reply_text(f"Usage: /setamount 10\nCurrent Amount: <b>₹{esc(current)}</b>", parse_mode="HTML")
         return
     amt = int(context.args[0])
     set_setting("amount", amt)
-    await update.message.reply_text(f"✅ Payment amount set to: **₹{amt}**", parse_mode="Markdown")
+    await update.message.reply_text(f"✅ Payment amount set to: <b>₹{amt}</b>", parse_mode="HTML")
+
 
 async def setqr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
@@ -180,30 +200,33 @@ async def setqr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("✅ QR code image saved successfully!")
     else:
         context.user_data["state"] = "awaiting_qr"
-        await update.message.reply_text("Please send your **QR code photo** now. (Send `/cancel` to abort)", parse_mode="Markdown")
+        await update.message.reply_text("Please send your <b>QR code photo</b> now. (Send /cancel to abort)", parse_mode="HTML")
+
 
 async def genlink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     context.user_data["state"] = "genlink_name"
-    await update.message.reply_text("📝 Enter a **name** for this file/link (for order identification):")
+    await update.message.reply_text("📝 Enter a <b>name</b> for this file/link:", parse_mode="HTML")
+
 
 async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     context.user_data["state"] = "batch_name"
-    await update.message.reply_text("📝 Enter a **name** for this batch:")
+    await update.message.reply_text("📝 Enter a <b>name</b> for this batch:", parse_mode="HTML")
+
 
 async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     if context.user_data.get("state") != "batch_items":
-        await update.message.reply_text("No active batch creation. Use `/batch` to start.")
+        await update.message.reply_text("No active batch creation. Use /batch to start.")
         return
 
     items = context.user_data.get("batch_items", [])
     if not items:
-        await update.message.reply_text("❌ No items added to the batch yet. Send items first or `/cancel`.")
+        await update.message.reply_text("❌ No items added to the batch yet. Send items first or /cancel.")
         return
 
     link_id = gen_id(8)
@@ -221,13 +244,14 @@ async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_username = context.bot.username
     link = f"https://t.me/{bot_username}?start={link_id}"
     await update.message.reply_text(
-        f"✅ **Batch Link Created!**\n\n"
-        f"📁 **Name:** {name}\n"
-        f"📦 **Total Items:** {len(items)}\n"
-        f"💰 **Amount:** ₹{amount}\n"
-        f"🔗 **Link:** `{link}`",
-        parse_mode="Markdown",
+        f"✅ <b>Batch Link Created!</b>\n\n"
+        f"📁 <b>Name:</b> {esc(name)}\n"
+        f"📦 <b>Total Items:</b> {len(items)}\n"
+        f"💰 <b>Amount:</b> ₹{esc(amount)}\n"
+        f"🔗 <b>Link:</b> <code>{esc(link)}</code>",
+        parse_mode="HTML",
     )
+
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
@@ -237,19 +261,20 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pending = orders_col.count_documents({"status": "pending"})
     approved = orders_col.count_documents({"status": "approved"})
     await update.message.reply_text(
-        f"**📊 Bot Statistics:**\n\n"
-        f"👥 Total Users: `{total_users}`\n"
-        f"🔗 Total Links/Batches: `{total_links}`\n"
-        f"⏳ Pending Orders: `{pending}`\n"
-        f"✅ Approved Orders: `{approved}`",
-        parse_mode="Markdown",
+        f"<b>📊 Bot Statistics:</b>\n\n"
+        f"👥 Total Users: <code>{total_users}</code>\n"
+        f"🔗 Total Links/Batches: <code>{total_links}</code>\n"
+        f"⏳ Pending Orders: <code>{pending}</code>\n"
+        f"✅ Approved Orders: <code>{approved}</code>",
+        parse_mode="HTML",
     )
+
 
 async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     if not context.args:
-        await update.message.reply_text("Usage: `/approve <OrderID / UserID>`", parse_mode="Markdown")
+        await update.message.reply_text("Usage: /approve &lt;OrderID / UserID&gt;", parse_mode="HTML")
         return
 
     query = context.args[0].strip()
@@ -257,12 +282,16 @@ async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.isdigit():
         or_conditions.append({"user_id": int(query)})
 
-    order = orders_col.find_one({"$or": or_conditions, "status": "pending"}, sort=[("created_at", -1)])
+    order = orders_col.find_one(
+        {"$or": or_conditions, "status": {"$in": ["pending", "proof_submitted"]}},
+        sort=[("created_at", -1)],
+    )
     if not order:
-        await update.message.reply_text(f"❌ No pending order found matching `{query}`.", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ No pending order found matching <code>{esc(query)}</code>.", parse_mode="HTML")
         return
 
     await deliver_order(context, order["_id"], update.message)
+
 
 async def deliver_order(context: ContextTypes.DEFAULT_TYPE, order_id: str, reply_msg=None):
     order = orders_col.find_one({"_id": order_id})
@@ -288,11 +317,11 @@ async def deliver_order(context: ContextTypes.DEFAULT_TYPE, order_id: str, reply
         await context.bot.send_message(
             chat_id=user_id,
             text=(
-                f"🎉 **Your payment has been approved!**\n"
-                f"📁 **File / Batch:** {link_data['name']}\n\n"
+                f"🎉 <b>Your payment has been approved!</b>\n"
+                f"📁 <b>File / Batch:</b> {esc(link_data['name'])}\n\n"
                 f"Delivering your files below 👇"
             ),
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
 
         for item in link_data.get("items", []):
@@ -303,12 +332,13 @@ async def deliver_order(context: ContextTypes.DEFAULT_TYPE, order_id: str, reply
             )
 
         if reply_msg:
-            await reply_msg.reply_text(f"✅ Order `{order_id}` approved and files sent to user `{user_id}`!", parse_mode="Markdown")
+            await reply_msg.reply_text(f"✅ Order <code>{esc(order_id)}</code> approved and files sent to user <code>{user_id}</code>!", parse_mode="HTML")
         return True
     except Exception as e:
         if reply_msg:
-            await reply_msg.reply_text(f"⚠️ Order approved, but failed to deliver files: `{e}`", parse_mode="Markdown")
+            await reply_msg.reply_text(f"⚠️ Order approved, but failed to deliver files: <code>{esc(e)}</code>", parse_mode="HTML")
         return False
+
 
 # ================= CALLBACKS =================
 
@@ -341,35 +371,20 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "created_at": datetime.utcnow(),
         })
 
-        await query.answer("Payment confirmation sent to admin!", show_alert=True)
+        context.user_data["state"] = "awaiting_proof"
+        context.user_data["pending_order_id"] = order_id
+
+        await query.answer("Please send UTR number or screenshot.", show_alert=True)
         await query.message.reply_text(
-            f"✅ **Payment confirmation sent!**\n"
-            f"🆔 **Order ID:** `{order_id}`\n"
-            f"Please wait while the admin reviews and approves your payment.",
-            parse_mode="Markdown",
-        )
-
-        admin_text = (
-            f"🔔 **New Payment Request**\n\n"
-            f"📁 **File / Batch:** `{batch_name}`\n"
-            f"💰 **Amount:** ₹{amount}\n"
-            f"👤 **Name:** {user.first_name or 'N/A'}\n"
-            f"🔗 **Username:** @{user.username if user.username else 'N/A'}\n"
-            f"🆔 **User ID:** `{uid}`\n"
-            f"📦 **Order ID:** `{order_id}`"
-        )
-        admin_kb = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{order_id}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{order_id}"),
-            ]
-        ])
-
-        await context.bot.send_message(
-            chat_id=ADMIN_ID,
-            text=admin_text,
-            parse_mode="Markdown",
-            reply_markup=admin_kb,
+            f"📌 <b>Order ID:</b> <code>{order_id}</code>\n\n"
+            "🇮🇳 <b>पेमेंट कन्फ़र्म करने के लिए कृपया:</b>\n"
+            "• <b>12-अंकों का UTR / Ref नंबर</b> भेजें, <b>या</b>\n"
+            "• <b>Payment Screenshot (SS)</b> अपलोड करें।\n\n"
+            "🇬🇧 <b>To confirm your payment, please send:</b>\n"
+            "• Your <b>12-digit UTR / Ref number</b>, <b>OR</b>\n"
+            "• Your <b>Payment Screenshot (SS)</b>.\n\n"
+            "<i>Send /cancel to abort.</i>",
+            parse_mode="HTML",
         )
         return
 
@@ -381,9 +396,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         order_id = data.split("_", 1)[1]
         ok = await deliver_order(context, order_id)
         if ok:
-            current_txt = query.message.text or ""
-            new_txt = current_txt + "\n\n✅ **APPROVED & SENT**"
-            await query.message.edit_text(text=new_txt, parse_mode="Markdown")
+            current_txt = query.message.text or query.message.caption or ""
+            new_txt = current_txt + "\n\n✅ <b>APPROVED &amp; SENT</b>"
+            if query.message.text:
+                await query.message.edit_text(text=new_txt, parse_mode="HTML")
+            else:
+                await query.message.edit_caption(caption=new_txt, parse_mode="HTML")
             await query.answer("Approved! Files delivered.", show_alert=True)
         else:
             await query.answer("Already approved or an error occurred.", show_alert=True)
@@ -391,7 +409,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("reject_"):
         order_id = data.split("_", 1)[1]
         order = orders_col.find_one({"_id": order_id})
-        if not order or order["status"] != "pending":
+        if not order or order["status"] not in ("pending", "proof_submitted"):
             await query.answer("This order is not pending.", show_alert=True)
             return
 
@@ -399,16 +417,23 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.bot.send_message(
                 chat_id=order["user_id"],
-                text="❌ **Your payment was rejected by the admin.**\nPlease ensure you have paid the exact amount and try again.",
-                parse_mode="Markdown",
+                text=(
+                    "❌ <b>Your payment was rejected by the admin.</b>\n"
+                    "आपका पेमेंट अस्वीकार कर दिया गया है। कृपया सही UTR नंबर या स्पष्ट Screenshot के साथ पुनः प्रयास करें।"
+                ),
+                parse_mode="HTML",
             )
         except Exception:
             pass
 
-        current_txt = query.message.text or ""
-        new_txt = current_txt + "\n\n❌ **REJECTED**"
-        await query.message.edit_text(text=new_txt, parse_mode="Markdown")
+        current_txt = query.message.text or query.message.caption or ""
+        new_txt = current_txt + "\n\n❌ <b>REJECTED</b>"
+        if query.message.text:
+            await query.message.edit_text(text=new_txt, parse_mode="HTML")
+        else:
+            await query.message.edit_caption(caption=new_txt, parse_mode="HTML")
         await query.answer("Order rejected.", show_alert=True)
+
 
 # ================= MESSAGE HANDLER =================
 
@@ -417,10 +442,11 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg:
         return
     uid = update.effective_user.id
+    user = update.effective_user
     state = context.user_data.get("state")
 
     # --- ADMIN WORKFLOWS ---
-    if uid == ADMIN_ID and state:
+    if uid == ADMIN_ID and state in ("awaiting_qr", "genlink_name", "genlink_item", "batch_name", "batch_items"):
         if state == "awaiting_qr":
             if msg.photo:
                 set_setting("qr_photo", msg.photo[-1].file_id)
@@ -437,9 +463,9 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["gen_name"] = msg.text.strip()
             context.user_data["state"] = "genlink_item"
             await msg.reply_text(
-                f"👍 Name saved: **{context.user_data['gen_name']}**\n"
-                "Now send or forward the **file, video, document, or message**:",
-                parse_mode="Markdown",
+                f"👍 Name saved: <b>{esc(context.user_data['gen_name'])}</b>\n"
+                "Now send or forward the <b>file, video, document, or message</b>:",
+                parse_mode="HTML",
             )
             return
 
@@ -456,11 +482,11 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.clear()
             link = f"https://t.me/{context.bot.username}?start={link_id}"
             await msg.reply_text(
-                f"✅ **Payment Link Ready!**\n\n"
-                f"📁 **Name:** {name}\n"
-                f"💰 **Amount:** ₹{amount}\n"
-                f"🔗 **Link:** `{link}`",
-                parse_mode="Markdown",
+                f"✅ <b>Payment Link Ready!</b>\n\n"
+                f"📁 <b>Name:</b> {esc(name)}\n"
+                f"💰 <b>Amount:</b> ₹{esc(amount)}\n"
+                f"🔗 <b>Link:</b> <code>{esc(link)}</code>",
+                parse_mode="HTML",
             )
             return
 
@@ -472,10 +498,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["batch_items"] = []
             context.user_data["state"] = "batch_items"
             await msg.reply_text(
-                f"👍 Batch name saved: **{context.user_data['batch_name']}**\n"
+                f"👍 Batch name saved: <b>{esc(context.user_data['batch_name'])}</b>\n"
                 "Send each file/message one by one.\n"
-                "Send **`/done`** when finished.",
-                parse_mode="Markdown",
+                "Send /done when finished.",
+                parse_mode="HTML",
             )
             return
 
@@ -485,8 +511,97 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "message_id": msg.message_id,
             })
             count = len(context.user_data["batch_items"])
-            await msg.reply_text(f"📥 Item #{count} saved! Send more or type **`/done`**.", parse_mode="Markdown")
+            await msg.reply_text(f"📥 Item #{count} saved! Send more or type /done.")
             return
+
+    # --- USER PROOF SUBMISSION (UTR OR SCREENSHOT) ---
+    if state == "awaiting_proof":
+        order_id = context.user_data.get("pending_order_id")
+        order = orders_col.find_one({"_id": order_id, "user_id": uid})
+        if not order:
+            context.user_data.clear()
+            await msg.reply_text("❌ Order not found. Please open the link again.")
+            return
+
+        proof_type = None
+        proof_value = None
+
+        if msg.photo:
+            proof_type = "screenshot"
+            proof_value = msg.photo[-1].file_id
+        elif msg.text and msg.text.strip():
+            candidate = msg.text.strip()
+            if len(candidate) < 6:
+                await msg.reply_text(
+                    "⚠️ Please send a valid <b>UTR number</b> OR a <b>payment screenshot (SS)</b>.\n"
+                    "कृपया सही <b>UTR नंबर</b> या <b>Screenshot (SS)</b> भेजें।",
+                    parse_mode="HTML",
+                )
+                return
+            proof_type = "utr"
+            proof_value = candidate
+        else:
+            await msg.reply_text(
+                "⚠️ Please send your <b>UTR number</b> or <b>payment screenshot (SS)</b>.\n"
+                "कृपया अपना <b>UTR नंबर</b> या <b>Screenshot</b> भेजें।",
+                parse_mode="HTML",
+            )
+            return
+
+        orders_col.update_one(
+            {"_id": order_id},
+            {"$set": {
+                "status": "proof_submitted",
+                "proof_type": proof_type,
+                "proof_value": proof_value,
+                "proof_at": datetime.utcnow(),
+            }},
+        )
+        context.user_data.clear()
+
+        await msg.reply_text(
+            f"✅ <b>Proof received!</b> / आपका प्रमाण प्राप्त हो गया है।\n"
+            f"🆔 <b>Order ID:</b> <code>{esc(order_id)}</code>\n"
+            "Admin will verify and deliver your files shortly.",
+            parse_mode="HTML",
+        )
+
+        admin_text = (
+            f"🔔 <b>Payment Proof Submitted</b>\n\n"
+            f"📁 <b>File / Batch:</b> <code>{esc(order['batch_name'])}</code>\n"
+            f"💰 <b>Amount:</b> ₹{esc(order['amount'])}\n"
+            f"👤 <b>Name:</b> {esc(user.first_name or 'N/A')}\n"
+            f"🔗 <b>Username:</b> @{esc(user.username) if user.username else 'N/A'}\n"
+            f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
+            f"📦 <b>Order ID:</b> <code>{esc(order_id)}</code>\n"
+            f"🧾 <b>Proof Type:</b> {esc(proof_type.upper())}"
+        )
+        if proof_type == "utr":
+            admin_text += f"\n🔢 <b>UTR / Ref:</b> <code>{esc(proof_value)}</code>"
+
+        admin_kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("✅ Approve", callback_data=f"approve_{order_id}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{order_id}"),
+            ]
+        ])
+
+        if proof_type == "screenshot":
+            await context.bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=proof_value,
+                caption=admin_text,
+                parse_mode="HTML",
+                reply_markup=admin_kb,
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=admin_text,
+                parse_mode="HTML",
+                reply_markup=admin_kb,
+            )
+
 
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
@@ -508,6 +623,7 @@ def main():
 
     print("Bot is running...")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
