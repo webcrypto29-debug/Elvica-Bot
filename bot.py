@@ -146,7 +146,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🔹 /setupi &lt;upi_id&gt; - Set UPI ID\n"
             "🔹 /setqr - Set QR code image\n"
             "🔹 /setamount &lt;amount&gt; - Set payment amount\n"
-            "🔹 /approve &lt;OrderID / UserID&gt; - Manually approve an order\n"
+            "🔹 /approve &lt;OrderID / UserID / @username / TxnID&gt; - Force approve &amp; deliver files\n"
             "🔹 /stats - View total users, links, and orders\n"
             "🔹 /cancel - Cancel active operation"
         )
@@ -270,27 +270,134 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def _resolve_approve_target(context: ContextTypes.DEFAULT_TYPE, raw_query: str):
+    """
+    Resolves OrderID, UserID, @username, or Transaction/UTR ID into:
+    (target_user_id, order_doc, link_data)
+    """
+    q = raw_query.strip()
+    order = None
+    target_user_id = None
+    link_data = None
+
+    # 1. Match Order ID or proof_value (UTR/Txn ID)
+    order = orders_col.find_one(
+        {"$or": [{"_id": q}, {"proof_value": q}]},
+        sort=[("created_at", -1)],
+    )
+    if order:
+        target_user_id = order.get("user_id")
+        if order.get("link_id"):
+            link_data = links_col.find_one({"_id": order["link_id"]})
+
+    # 2. Match numeric User ID
+    if not target_user_id and q.isdigit():
+        target_user_id = int(q)
+        if not order:
+            order = orders_col.find_one({"user_id": target_user_id}, sort=[("created_at", -1)])
+        if order and order.get("link_id"):
+            link_data = links_col.find_one({"_id": order["link_id"]})
+
+    # 3. Match @username (DB first, then Telegram API)
+    if not target_user_id:
+        uname = q[1:].lower() if q.startswith("@") else q.lower()
+        user_doc = users_col.find_one({"username": {"$regex": f"^{uname}$", "$options": "i"}})
+        if user_doc and user_doc.get("_id"):
+            target_user_id = int(user_doc["_id"])
+        elif q.startswith("@"):
+            try:
+                chat = await context.bot.get_chat(q)
+                target_user_id = int(chat.id)
+            except Exception:
+                target_user_id = None
+
+        if target_user_id and not order:
+            order = orders_col.find_one({"user_id": target_user_id}, sort=[("created_at", -1)])
+        if order and order.get("link_id"):
+            link_data = links_col.find_one({"_id": order["link_id"]})
+
+    # Fallback: latest created link/batch so force delivery still works even without prior order/check
+    if not link_data:
+        link_data = links_col.find_one(sort=[("_id", -1)])
+
+    return target_user_id, order, link_data
+
+
 async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
     if not context.args:
-        await update.message.reply_text("Usage: /approve &lt;OrderID / UserID&gt;", parse_mode="HTML")
+        await update.message.reply_text("Usage: /approve &lt;OrderID / UserID / @username / TxnID&gt;", parse_mode="HTML")
         return
 
-    query = context.args[0].strip()
-    or_conditions = [{"_id": query}]
-    if query.isdigit():
-        or_conditions.append({"user_id": int(query)})
+    raw_query = " ".join(context.args).strip()
+    target_user_id, order, link_data = await _resolve_approve_target(context, raw_query)
 
-    order = orders_col.find_one(
-        {"$or": or_conditions, "status": {"$in": ["pending", "proof_submitted"]}},
-        sort=[("created_at", -1)],
+    if not target_user_id:
+        await update.message.reply_text(
+            f"❌ Could not resolve <code>{esc(raw_query)}</code>. Use numeric User ID or Order/Txn ID.",
+            parse_mode="HTML",
+        )
+        return
+
+    if not link_data or not link_data.get("items"):
+        await update.message.reply_text("❌ No files/items found in database to deliver.", parse_mode="HTML")
+        return
+
+    if order:
+        orders_col.update_one(
+            {"_id": order["_id"]},
+            {"$set": {"status": "approved", "force_approved_by_query": raw_query}},
+        )
+        order_ref = order["_id"]
+    else:
+        order_ref = f"MANUAL-{gen_id(6).upper()}"
+        orders_col.insert_one({
+            "_id": order_ref,
+            "user_id": target_user_id,
+            "username": "N/A",
+            "name": "Manual Override",
+            "link_id": link_data["_id"],
+            "batch_name": link_data["name"],
+            "amount": link_data.get("amount", get_setting("amount", 10)),
+            "proof_value": raw_query,
+            "status": "approved",
+            "created_at": datetime.utcnow(),
+        })
+
+    users_col.update_one(
+        {"_id": target_user_id},
+        {"$set": {"manual_approved": True}},
+        upsert=True,
     )
-    if not order:
-        await update.message.reply_text(f"❌ No pending order found matching <code>{esc(query)}</code>.", parse_mode="HTML")
-        return
 
-    await deliver_order(context, order["_id"], update.message)
+    try:
+        await context.bot.send_message(
+            chat_id=target_user_id,
+            text=(
+                f"🎉 <b>Your payment has been approved!</b>\n"
+                f"📁 <b>File / Batch:</b> {esc(link_data['name'])}\n\n"
+                f"Delivering your files below 👇"
+            ),
+            parse_mode="HTML",
+        )
+
+        for item in link_data.get("items", []):
+            await context.bot.copy_message(
+                chat_id=target_user_id,
+                from_chat_id=item["chat_id"],
+                message_id=item["message_id"],
+            )
+
+        await update.message.reply_text(
+            f"✅ Force approved <code>{esc(order_ref)}</code> and files sent to user <code>{target_user_id}</code>!",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await update.message.reply_text(
+            f"⚠️ Force approved <code>{esc(order_ref)}</code>, but failed to deliver files: <code>{esc(e)}</code>",
+            parse_mode="HTML",
+        )
 
 
 async def deliver_order(context: ContextTypes.DEFAULT_TYPE, order_id: str, reply_msg=None):
