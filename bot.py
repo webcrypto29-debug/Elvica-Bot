@@ -58,6 +58,16 @@ def esc(text) -> str:
     return html.escape(str(text or ""))
 
 
+def parse_amount(raw: str):
+    try:
+        val = float(raw.strip())
+        if val <= 0:
+            return None
+        return int(val) if val.is_integer() else round(val, 2)
+    except Exception:
+        return None
+
+
 # ================= RENDER HEALTH SERVER =================
 
 async def start_health_server():
@@ -143,10 +153,14 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🔹 /genlink - Create a single file/item payment link\n"
             "🔹 /batch - Create a multi-item batch payment link\n"
             "🔹 /done - Finish batch creation and generate link\n"
+            "🔹 /links - View all links with IDs, names &amp; amounts\n"
+            "🔹 /editlink &lt;link_id&gt; - Replace/update files inside an existing link\n"
+            "🔹 /setlinkamount &lt;link_id&gt; &lt;amount&gt; - Change amount of one link\n"
             "🔹 /setupi &lt;upi_id&gt; - Set UPI ID\n"
             "🔹 /setqr - Set QR code image\n"
-            "🔹 /setamount &lt;amount&gt; - Set payment amount\n"
+            "🔹 /setamount &lt;amount&gt; - Set default payment amount (up/down)\n"
             "🔹 /approve &lt;OrderID / UserID / @username / TxnID&gt; - Force approve &amp; deliver files\n"
+            "🔹 /resend &lt;OrderID / UserID / @username&gt; [link_id] - Resend files to user\n"
             "🔹 /stats - View total users, links, and orders\n"
             "🔹 /cancel - Cancel active operation"
         )
@@ -182,13 +196,93 @@ async def setupi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def setamount_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
-    if not context.args or not context.args[0].isdigit():
-        current = get_setting("amount", 10)
-        await update.message.reply_text(f"Usage: /setamount 10\nCurrent Amount: <b>₹{esc(current)}</b>", parse_mode="HTML")
+    current = get_setting("amount", 10)
+    if not context.args:
+        await update.message.reply_text(
+            f"Usage: /setamount 25  (or /setamount +5, /setamount -3)\nCurrent Amount: <b>₹{esc(current)}</b>",
+            parse_mode="HTML",
+        )
         return
-    amt = int(context.args[0])
+
+    raw = context.args[0].strip()
+    if raw.startswith(("+", "-")):
+        delta = parse_amount(raw[1:])
+        if delta is None:
+            await update.message.reply_text("❌ Invalid amount adjustment.")
+            return
+        new_amt = float(current) + (delta if raw.startswith("+") else -delta)
+        if new_amt <= 0:
+            await update.message.reply_text("❌ Amount must be greater than 0.")
+            return
+        amt = int(new_amt) if float(new_amt).is_integer() else round(new_amt, 2)
+    else:
+        amt = parse_amount(raw)
+        if amt is None:
+            await update.message.reply_text("❌ Invalid amount.")
+            return
+
     set_setting("amount", amt)
-    await update.message.reply_text(f"✅ Payment amount set to: <b>₹{amt}</b>", parse_mode="HTML")
+    await update.message.reply_text(f"✅ Default payment amount set to: <b>₹{esc(amt)}</b>", parse_mode="HTML")
+
+
+async def setlinkamount_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if len(context.args) < 2:
+        await update.message.reply_text("Usage: /setlinkamount &lt;link_id&gt; &lt;amount&gt;", parse_mode="HTML")
+        return
+    link_id = context.args[0].strip()
+    amt = parse_amount(context.args[1])
+    if amt is None:
+        await update.message.reply_text("❌ Invalid amount.")
+        return
+    res = links_col.update_one({"_id": link_id}, {"$set": {"amount": amt}})
+    if res.matched_count == 0:
+        await update.message.reply_text(f"❌ Link <code>{esc(link_id)}</code> not found.", parse_mode="HTML")
+        return
+    await update.message.reply_text(f"✅ Link <code>{esc(link_id)}</code> amount updated to <b>₹{esc(amt)}</b>.", parse_mode="HTML")
+
+
+async def links_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    docs = list(links_col.find().sort("_id", -1).limit(30))
+    if not docs:
+        await update.message.reply_text("No links created yet.")
+        return
+
+    lines = ["<b>📂 Saved Links (Link ID ≠ Order ID):</b>\n"]
+    for d in docs:
+        lid = d["_id"]
+        name = d.get("name", "Unnamed")
+        amt = d.get("amount", get_setting("amount", 10))
+        cnt = len(d.get("items", []))
+        lines.append(f"• <code>{esc(lid)}</code> | <b>{esc(name)}</b> | ₹{esc(amt)} | {cnt} item(s)")
+    lines.append("\n<i>Note: Link ID identifies the file/batch; each user payment gets a unique Order ID (ORD...).</i>")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def editlink_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /editlink &lt;link_id&gt;", parse_mode="HTML")
+        return
+    link_id = context.args[0].strip()
+    link_data = links_col.find_one({"_id": link_id})
+    if not link_data:
+        await update.message.reply_text(f"❌ Link <code>{esc(link_id)}</code> not found.", parse_mode="HTML")
+        return
+
+    context.user_data["state"] = "editlink_items"
+    context.user_data["edit_link_id"] = link_id
+    context.user_data["edit_link_items"] = []
+    await update.message.reply_text(
+        f"✏️ Editing <b>{esc(link_data.get('name', link_id))}</b> (<code>{esc(link_id)}</code>)\n"
+        "Send the new replacement file(s)/message(s) one by one.\n"
+        "Send /done when finished (same link stays valid).",
+        parse_mode="HTML",
+    )
 
 
 async def setqr_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -220,7 +314,29 @@ async def batch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def done_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
-    if context.user_data.get("state") != "batch_items":
+
+    state = context.user_data.get("state")
+
+    if state == "editlink_items":
+        link_id = context.user_data.get("edit_link_id")
+        items = context.user_data.get("edit_link_items", [])
+        if not items:
+            await update.message.reply_text("❌ No replacement items sent yet. Send items or /cancel.")
+            return
+        links_col.update_one({"_id": link_id}, {"$set": {"items": items}})
+        context.user_data.clear()
+        bot_username = context.bot.username
+        link = f"https://t.me/{bot_username}?start={link_id}"
+        await update.message.reply_text(
+            f"✅ <b>Link Updated (Same URL Kept)!</b>\n\n"
+            f"🆔 <b>Link ID:</b> <code>{esc(link_id)}</code>\n"
+            f"📦 <b>New Items:</b> {len(items)}\n"
+            f"🔗 <b>Link:</b> <code>{esc(link)}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    if state != "batch_items":
         await update.message.reply_text("No active batch creation. Use /batch to start.")
         return
 
@@ -280,7 +396,6 @@ async def _resolve_approve_target(context: ContextTypes.DEFAULT_TYPE, raw_query:
     target_user_id = None
     link_data = None
 
-    # 1. Match Order ID or proof_value (UTR/Txn ID)
     order = orders_col.find_one(
         {"$or": [{"_id": q}, {"proof_value": q}]},
         sort=[("created_at", -1)],
@@ -290,7 +405,6 @@ async def _resolve_approve_target(context: ContextTypes.DEFAULT_TYPE, raw_query:
         if order.get("link_id"):
             link_data = links_col.find_one({"_id": order["link_id"]})
 
-    # 2. Match numeric User ID
     if not target_user_id and q.isdigit():
         target_user_id = int(q)
         if not order:
@@ -298,7 +412,6 @@ async def _resolve_approve_target(context: ContextTypes.DEFAULT_TYPE, raw_query:
         if order and order.get("link_id"):
             link_data = links_col.find_one({"_id": order["link_id"]})
 
-    # 3. Match @username (DB first, then Telegram API)
     if not target_user_id:
         uname = q[1:].lower() if q.startswith("@") else q.lower()
         user_doc = users_col.find_one({"username": {"$regex": f"^{uname}$", "$options": "i"}})
@@ -316,11 +429,37 @@ async def _resolve_approve_target(context: ContextTypes.DEFAULT_TYPE, raw_query:
         if order and order.get("link_id"):
             link_data = links_col.find_one({"_id": order["link_id"]})
 
-    # Fallback: latest created link/batch so force delivery still works even without prior order/check
     if not link_data:
         link_data = links_col.find_one(sort=[("_id", -1)])
 
     return target_user_id, order, link_data
+
+
+async def _send_link_items(context: ContextTypes.DEFAULT_TYPE, user_id: int, link_data: dict, header_note: str = ""):
+    await context.bot.send_message(
+        chat_id=user_id,
+        text=(
+            f"🎉 <b>Your payment has been approved!</b>\n"
+            f"📁 <b>File / Batch:</b> {esc(link_data['name'])}\n"
+            f"{header_note}\n"
+            f"Delivering your files below 👇"
+        ),
+        parse_mode="HTML",
+    )
+
+    sent = 0
+    failed = 0
+    for item in link_data.get("items", []):
+        try:
+            await context.bot.copy_message(
+                chat_id=user_id,
+                from_chat_id=item["chat_id"],
+                message_id=item["message_id"],
+            )
+            sent += 1
+        except Exception:
+            failed += 1
+    return sent, failed
 
 
 async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -372,25 +511,10 @@ async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        await context.bot.send_message(
-            chat_id=target_user_id,
-            text=(
-                f"🎉 <b>Your payment has been approved!</b>\n"
-                f"📁 <b>File / Batch:</b> {esc(link_data['name'])}\n\n"
-                f"Delivering your files below 👇"
-            ),
-            parse_mode="HTML",
-        )
-
-        for item in link_data.get("items", []):
-            await context.bot.copy_message(
-                chat_id=target_user_id,
-                from_chat_id=item["chat_id"],
-                message_id=item["message_id"],
-            )
-
+        sent, failed = await _send_link_items(context, target_user_id, link_data)
         await update.message.reply_text(
-            f"✅ Force approved <code>{esc(order_ref)}</code> and files sent to user <code>{target_user_id}</code>!",
+            f"✅ Force approved <code>{esc(order_ref)}</code> (Link: <code>{esc(link_data['_id'])}</code>) "
+            f"→ sent <b>{sent}</b>, failed <b>{failed}</b> to <code>{target_user_id}</code>.",
             parse_mode="HTML",
         )
     except Exception as e:
@@ -398,6 +522,44 @@ async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"⚠️ Force approved <code>{esc(order_ref)}</code>, but failed to deliver files: <code>{esc(e)}</code>",
             parse_mode="HTML",
         )
+
+
+async def resend_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /resend &lt;OrderID / UserID / @username&gt; [link_id]", parse_mode="HTML")
+        return
+
+    target_query = context.args[0].strip()
+    override_link_id = context.args[1].strip() if len(context.args) > 1 else None
+
+    target_user_id, order, link_data = await _resolve_approve_target(context, target_query)
+    if override_link_id:
+        override_doc = links_col.find_one({"_id": override_link_id})
+        if not override_doc:
+            await update.message.reply_text(f"❌ Link <code>{esc(override_link_id)}</code> not found.", parse_mode="HTML")
+            return
+        link_data = override_doc
+
+    if not target_user_id:
+        await update.message.reply_text(f"❌ Could not resolve <code>{esc(target_query)}</code>.", parse_mode="HTML")
+        return
+    if not link_data or not link_data.get("items"):
+        await update.message.reply_text("❌ No items found to resend.", parse_mode="HTML")
+        return
+
+    sent, failed = await _send_link_items(
+        context,
+        target_user_id,
+        link_data,
+        header_note=f"🆔 Order: <code>{esc(order['_id'] if order else 'MANUAL')}</code>",
+    )
+    await update.message.reply_text(
+        f"🔁 Resent Link <code>{esc(link_data['_id'])}</code> to <code>{target_user_id}</code> "
+        f"(sent: <b>{sent}</b>, failed: <b>{failed}</b>).",
+        parse_mode="HTML",
+    )
 
 
 async def deliver_order(context: ContextTypes.DEFAULT_TYPE, order_id: str, reply_msg=None):
@@ -421,25 +583,12 @@ async def deliver_order(context: ContextTypes.DEFAULT_TYPE, order_id: str, reply
     orders_col.update_one({"_id": order_id}, {"$set": {"status": "approved"}})
 
     try:
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                f"🎉 <b>Your payment has been approved!</b>\n"
-                f"📁 <b>File / Batch:</b> {esc(link_data['name'])}\n\n"
-                f"Delivering your files below 👇"
-            ),
-            parse_mode="HTML",
-        )
-
-        for item in link_data.get("items", []):
-            await context.bot.copy_message(
-                chat_id=user_id,
-                from_chat_id=item["chat_id"],
-                message_id=item["message_id"],
-            )
-
+        sent, failed = await _send_link_items(context, user_id, link_data)
         if reply_msg:
-            await reply_msg.reply_text(f"✅ Order <code>{esc(order_id)}</code> approved and files sent to user <code>{user_id}</code>!", parse_mode="HTML")
+            await reply_msg.reply_text(
+                f"✅ Order <code>{esc(order_id)}</code> approved (sent: {sent}, failed: {failed}) to <code>{user_id}</code>!",
+                parse_mode="HTML",
+            )
         return True
     except Exception as e:
         if reply_msg:
@@ -553,7 +702,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = context.user_data.get("state")
 
     # --- ADMIN WORKFLOWS ---
-    if uid == ADMIN_ID and state in ("awaiting_qr", "genlink_name", "genlink_item", "batch_name", "batch_items"):
+    if uid == ADMIN_ID and state in ("awaiting_qr", "genlink_name", "genlink_item", "batch_name", "batch_items", "editlink_items"):
         if state == "awaiting_qr":
             if msg.photo:
                 set_setting("qr_photo", msg.photo[-1].file_id)
@@ -621,6 +770,15 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(f"📥 Item #{count} saved! Send more or type /done.")
             return
 
+        if state == "editlink_items":
+            context.user_data["edit_link_items"].append({
+                "chat_id": msg.chat_id,
+                "message_id": msg.message_id,
+            })
+            count = len(context.user_data["edit_link_items"])
+            await msg.reply_text(f"✏️ Replacement item #{count} queued! Send more or type /done.")
+            return
+
     # --- USER PROOF SUBMISSION (UTR OR SCREENSHOT) ---
     if state == "awaiting_proof":
         order_id = context.user_data.get("pending_order_id")
@@ -676,6 +834,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         admin_text = (
             f"🔔 <b>Payment Proof Submitted</b>\n\n"
             f"📁 <b>File / Batch:</b> <code>{esc(order['batch_name'])}</code>\n"
+            f"🔗 <b>Link ID:</b> <code>{esc(order['link_id'])}</code>\n"
             f"💰 <b>Amount:</b> ₹{esc(order['amount'])}\n"
             f"👤 <b>Name:</b> {esc(user.first_name or 'N/A')}\n"
             f"🔗 <b>Username:</b> @{esc(user.username) if user.username else 'N/A'}\n"
@@ -718,12 +877,16 @@ def main():
     app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("setupi", setupi_cmd))
     app.add_handler(CommandHandler("setamount", setamount_cmd))
+    app.add_handler(CommandHandler("setlinkamount", setlinkamount_cmd))
+    app.add_handler(CommandHandler("links", links_cmd))
+    app.add_handler(CommandHandler("editlink", editlink_cmd))
     app.add_handler(CommandHandler("setqr", setqr_cmd))
     app.add_handler(CommandHandler("genlink", genlink_cmd))
     app.add_handler(CommandHandler("batch", batch_cmd))
     app.add_handler(CommandHandler("done", done_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("approve", approve_cmd))
+    app.add_handler(CommandHandler("resend", resend_cmd))
 
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(~filters.COMMAND, message_handler))
