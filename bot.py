@@ -152,15 +152,16 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🔹 /start - Start bot or open link\n"
             "🔹 /genlink - Create a single file/item payment link\n"
             "🔹 /batch - Create a multi-item batch payment link\n"
-            "🔹 /done - Finish batch creation and generate link\n"
+            "🔹 /done - Finish batch creation or link edit\n"
             "🔹 /links - View all links with IDs, names &amp; amounts\n"
-            "🔹 /editlink &lt;link_id&gt; - Replace/update files inside an existing link\n"
+            "🔹 /editlink &lt;link_id&gt; - Replace files inside an existing link\n"
             "🔹 /setlinkamount &lt;link_id&gt; &lt;amount&gt; - Change amount of one link\n"
             "🔹 /setupi &lt;upi_id&gt; - Set UPI ID\n"
             "🔹 /setqr - Set QR code image\n"
             "🔹 /setamount &lt;amount&gt; - Set default payment amount (up/down)\n"
             "🔹 /approve &lt;OrderID / UserID / @username / TxnID&gt; - Force approve &amp; deliver files\n"
             "🔹 /resend &lt;OrderID / UserID / @username&gt; [link_id] - Resend files to user\n"
+            "🔹 /proofs [utr|ss] - View UTR and screenshot proof details\n"
             "🔹 /stats - View total users, links, and orders\n"
             "🔹 /cancel - Cancel active operation"
         )
@@ -384,6 +385,45 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ Approved Orders: <code>{approved}</code>",
         parse_mode="HTML",
     )
+
+
+async def proofs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    mode = context.args[0].lower().strip() if context.args else "all"
+    query = {"proof_type": {"$in": ["utr", "screenshot"]}}
+
+    if mode in ("utr", "utrs"):
+        query = {"proof_type": "utr"}
+    elif mode in ("ss", "screenshot", "screenshots"):
+        query = {"proof_type": "screenshot"}
+
+    docs = list(orders_col.find(query).sort("created_at", -1).limit(20))
+    if not docs:
+        await update.message.reply_text("No UTR or screenshot proofs found.")
+        return
+
+    lines = [f"<b>🧾 Payment Proofs ({esc(mode.upper())}):</b>\n"]
+    for d in docs:
+        oid = d.get("_id", "N/A")
+        uid = d.get("user_id", "N/A")
+        uname = d.get("username")
+        uname_str = f"@{uname}" if uname and uname != "N/A" else "N/A"
+        batch = d.get("batch_name", "N/A")
+        ptype = (d.get("proof_type") or "N/A").upper()
+        pval = d.get("proof_value", "")
+        dt = d.get("proof_at") or d.get("created_at")
+        date_str = dt.strftime("%Y-%m-%d %H:%M") if dt else "N/A"
+        status = (d.get("status") or "N/A").upper()
+
+        proof_detail = f"UTR: <code>{esc(pval)}</code>" if ptype == "UTR" else "SS: <i>Photo saved</i>"
+        lines.append(
+            f"• <b>{ptype}</b> | <code>{esc(oid)}</code> | UID: <code>{esc(uid)}</code> ({esc(uname_str)})\n"
+            f"  📦 {esc(batch)} | {proof_detail} | 📅 {esc(date_str)} | {esc(status)}"
+        )
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
 
 async def _resolve_approve_target(context: ContextTypes.DEFAULT_TYPE, raw_query: str):
@@ -885,6 +925,7 @@ def main():
     app.add_handler(CommandHandler("batch", batch_cmd))
     app.add_handler(CommandHandler("done", done_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("proofs", proofs_cmd))
     app.add_handler(CommandHandler("approve", approve_cmd))
     app.add_handler(CommandHandler("resend", resend_cmd))
 
